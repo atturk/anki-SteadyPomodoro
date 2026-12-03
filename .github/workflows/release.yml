@@ -1,0 +1,56 @@
+name: Release .ankiaddon
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Syntax check Python modules
+        run: python -m py_compile __init__.py coach.py messages.py prayer_times.py stats.py telegram_bot.py
+
+      - name: Package .ankiaddon archive
+        shell: bash
+        run: |
+          TAG="${{ github.ref_name }}"
+          OUT="steady_pomodoro-${TAG}.ankiaddon"
+
+          zip -r "$OUT" . \
+            -x ".git/*" \
+            -x ".github/*" \
+            -x ".gitignore" \
+            -x "meta.json" \
+            -x "user_files/*" \
+            -x "__pycache__/*" \
+            -x "*/__pycache__/*" \
+            -x "*.pyc" \
+            -x "*.pyo" \
+            -x ".DS_Store" \
+            -x "*.ankiaddon"
+
+          echo "Package contents:"
+          unzip -l "$OUT"
+          echo "ADDON_FILE=$OUT" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ADDON_FILE }}
+          name: "Steady Pomodoro ${{ github.ref_name }}"
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

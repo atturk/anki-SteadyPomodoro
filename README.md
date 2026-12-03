@@ -17,7 +17,7 @@ A quiet, customizable Pomodoro timer & study focus companion for Anki's reviewer
 ## Installation
 
 ### Option 1 — `.ankiaddon` Release (Recommended)
-1. Download `steady-pomodoro-v2.3.0.ankiaddon` from the [Releases](https://github.com/atturk/anki-SteadyPomodoro/releases) page.
+1. Download the latest `.ankiaddon` file (e.g. `steady_pomodoro-v0.1.0.ankiaddon`) from the [Releases](https://github.com/atturk/anki-SteadyPomodoro/releases) page.
 2. Double-click the file or open **Anki → Tools → Add-ons → Install from file…** and restart Anki.
 
 ### Option 2 — From Source
