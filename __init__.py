@@ -1,0 +1,3468 @@
+"""
+Steady Pomodoro — a quiet Pomodoro timer that lives in the corner of Anki's reviewer.
+
+The timer runs in Python (so it keeps going when you leave the reviewer);
+the reviewer page only draws it.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from datetime import datetime, timedelta
+
+from anki.hooks import wrap
+from aqt import gui_hooks, mw
+from aqt.qt import (
+    QAbstractItemView,
+    QAction,
+    QCheckBox,
+    QColor,
+    QColorDialog,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QKeySequence,
+    QKeySequenceEdit,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QLocale,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSize,
+    QSizePolicy,
+    QSlider,
+    QSpinBox,
+    Qt,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTime,
+    QTimer,
+    QVBoxLayout,
+    QWidget,
+)
+from aqt.reviewer import Reviewer
+from aqt.utils import showInfo, tooltip
+
+from . import coach
+from . import messages
+from . import prayer_times as pt
+from . import stats
+from . import telegram_bot as tg
+
+try:
+    from aqt.theme import theme_manager
+except ImportError:  # very old Anki
+    theme_manager = None
+
+ADDON = __name__
+HERE = os.path.dirname(__file__)
+
+DEFAULTS = {
+    "card_mode": False,
+    "card_target": 20,
+    "menubar_counter": False,
+    "focus_minutes": 25,
+    "short_break_minutes": 5,
+    "long_break_minutes": 15,
+    "sessions_before_long_break": 4,
+    "auto_start_on_review": True,
+    "auto_start_breaks": True,
+    "auto_start_focus": False,
+    "pause_when_leaving_review": False,
+    "allow_pause": True,
+    "pause_penalty": False,
+    "pause_penalty_minutes": 2,
+    "position": "bottom-right",
+    "thread_position": "bottom",
+    "custom_position": None,
+    "draggable": True,
+    "size": 100,
+    "idle_opacity": 35,
+    "focus_color": "",
+    "break_color": "",
+    "overtime_color": "#c4705a",
+    "answer_feedback": True,
+    "answer_feedback_target": "both",
+    "glow_size": 100,
+    "again_color": "#c4705a",
+    "hard_color": "#c9a24d",
+    "good_color": "#6f9a6f",
+    "easy_color": "#5b7fa6",
+    "show_time": True,
+    "show_thread": True,
+    "break_screen": True,
+    "break_tolerance_seconds": 5,
+    "auto_sync_on_break": False,
+    "triple_space_skip": True,
+    "break_end_action": "return",
+    "chime": True,
+    "shortcut": "Ctrl+Alt+P",
+    # Prayer-time breaks are opt-in and stay off unless switched on in Settings.
+    "prayer_breaks": False,
+    "prayer_city": "",
+    "prayer_latitude": None,
+    "prayer_longitude": None,
+    "prayer_method": "mwl",
+    "prayer_asr": "standard",
+    "prayer_high_latitude": "middle",
+    "prayer_list": ["fajr", "dhuhr", "asr", "maghrib", "isha"],
+    "prayer_break_minutes": 15,
+    "prayer_delay_minutes": 0,
+    "prayer_heads_up_minutes": 5,
+    "prayer_allow_end_early": True,
+    "prayer_adjust": {"fajr": 0, "dhuhr": 0, "asr": 0, "maghrib": 0, "isha": 0},
+    # Break screen: personal messages and a game that carries on from break to break.
+    "your_name": "",
+    "message_mode": "mix",
+    "message_types": ["inspiration", "islamic", "roast", "facts"],
+    "custom_messages": [],
+    "break_games": True,
+    "break_stats": True,
+    "focus_coach": True,
+    # Background sound, generated on the computer so it works offline.
+    "sound": "off",
+    "sound_volume": 40,
+    "sound_during": "breaks",
+    # Telegram break-end notifications (opt-in, off by default).
+    "telegram_enabled": False,
+    "telegram_bots": [],
+    "telegram_bot_token": "",
+    "telegram_chat_id": "",
+    "telegram_message": "Break is over, {name}! Time for your next focus session ({target}). {cards_left} cards left today.",
+    "telegram_heads_up_seconds": 0,
+    "telegram_heads_up_message": "Heads up: your break ends in {seconds_left}s!",
+    "telegram_nag_minutes": 0,
+    "telegram_nag_message": "Still away? Your break ended {nag_minutes} min ago — come back to Anki!",
+}
+
+SOUNDS = [
+    ("Off", "off"),
+    ("Rain", "rain"),
+    ("Rain & thunder", "storm"),
+    ("Ocean waves", "waves"),
+    ("Wind", "wind"),
+    ("Fireplace", "fire"),
+    ("White noise", "white"),
+    ("Pink noise", "pink"),
+    ("Brown noise", "brown"),
+]
+
+# Settings that change the calculated times (used as a cache key).
+PRAYER_CALC_KEYS = [
+    "prayer_latitude",
+    "prayer_longitude",
+    "prayer_method",
+    "prayer_asr",
+    "prayer_high_latitude",
+    "prayer_adjust",
+]
+
+POSITIONS = [
+    ("Bottom right", "bottom-right"),
+    ("Bottom left", "bottom-left"),
+    ("Top right", "top-right"),
+    ("Top left", "top-left"),
+    ("Where I dragged it", "custom"),
+]
+
+THREAD_POSITIONS = [
+    ("Bottom", "bottom"),
+    ("Top", "top"),
+]
+
+BREAK_END_ACTIONS = [
+    ("Return to review screen immediately", "return"),
+    ("Blinking 0:00", "blink"),
+    ("Overtime Stopwatch", "stopwatch"),
+]
+
+# Muted picks offered as "custom colours" in the colour picker.
+PALETTE = [
+    "#6d7c91",  # slate
+    "#7d9a84",  # sage
+    "#5b7fa6",  # dusk blue
+    "#5e9a9a",  # teal
+    "#8a6f94",  # plum
+    "#b07a7a",  # clay rose
+    "#b39a6b",  # sand
+    "#55595e",  # graphite
+]
+
+FOCUS, SHORT, LONG = "focus", "short", "long"
+PHASE_NAMES = {FOCUS: "Focus", SHORT: "Short break", LONG: "Long break"}
+
+
+def conf() -> dict:
+    c = dict(DEFAULTS)
+    c.update(mw.addonManager.getConfig(ADDON) or {})
+    return c
+
+
+def _read(name: str) -> str:
+    with open(os.path.join(HERE, "web", name), encoding="utf-8") as f:
+        return f.read()
+
+
+CSS = _read("pomo.css")
+HTML = _read("pomo.html")
+JS = _read("pomo.js")
+GAMES_JS = _read("games.js")
+SOUNDS_JS = _read("sounds.js")
+WORDS = _read("words.txt").strip()  # Daily word dictionary, 5-letter words run together
+
+# Game progress lives in user_files so it survives add-on updates.
+GAME_FILE = os.path.join(HERE, "user_files", "games.json")
+COACH_FILE = os.path.join(HERE, "user_files", "focus_history.json")
+STATE_FILE = os.path.join(HERE, "user_files", "session_state.json")
+
+
+def _study_day_key() -> str:
+    """Returns a stable YYYY-MM-DD key for Anki's current study day."""
+    try:
+        if mw is not None and getattr(mw, "col", None) and getattr(mw.col, "sched", None):
+            cutoff = int(mw.col.sched.day_cutoff)
+            return datetime.fromtimestamp(cutoff - 86400).strftime("%Y-%m-%d")
+    except Exception:
+        pass
+    return (datetime.now() - timedelta(hours=4)).strftime("%Y-%m-%d")
+
+
+def _load_games() -> dict:
+    try:
+        with open(GAME_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+game_save = _load_games()
+
+
+def save_games(raw: str) -> None:
+    global game_save
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return
+    if not isinstance(data, dict):
+        return
+    game_save = data
+    try:
+        os.makedirs(os.path.dirname(GAME_FILE), exist_ok=True)
+        tmp = GAME_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, GAME_FILE)
+    except OSError:
+        pass
+
+
+def clock(t) -> str:
+    """A time in the computer's own 12/24-hour style."""
+    try:
+        return QLocale().toString(QTime(t.hour, t.minute), QLocale.FormatType.ShortFormat)
+    except Exception:
+        return t.strftime("%H:%M")
+
+
+def _praying() -> bool:
+    g = globals().get("guard")
+    return bool(g is not None and g.active)
+
+
+def night_mode() -> bool:
+    if theme_manager is None:
+        return False
+    return bool(getattr(theme_manager, "night_mode", False))
+
+
+def _normalize_bot(raw: dict | None, idx: int = 1) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    try:
+        offset = int(raw.get("send_offset_seconds") or 0)
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        heads_up = int(raw.get("heads_up_seconds") or 0)
+    except (TypeError, ValueError):
+        heads_up = 0
+    try:
+        nag = int(raw.get("nag_minutes") or 0)
+    except (TypeError, ValueError):
+        nag = 0
+    return {
+        "name": str(raw.get("name") or f"Bot {idx}").strip() or f"Bot {idx}",
+        "enabled": bool(raw.get("enabled", True)),
+        "bot_token": str(raw.get("bot_token") or "").strip(),
+        "chat_id": str(raw.get("chat_id") or "").strip(),
+        "send_offset_seconds": max(-300, min(3600, offset)),
+        "message": str(raw.get("message") or DEFAULTS["telegram_message"]).strip()
+        or DEFAULTS["telegram_message"],
+        "heads_up_seconds": max(0, min(300, heads_up)),
+        "heads_up_message": str(
+            raw.get("heads_up_message") or DEFAULTS["telegram_heads_up_message"]
+        ).strip()
+        or DEFAULTS["telegram_heads_up_message"],
+        "nag_minutes": max(0, min(60, nag)),
+        "nag_message": str(raw.get("nag_message") or DEFAULTS["telegram_nag_message"]).strip()
+        or DEFAULTS["telegram_nag_message"],
+    }
+
+
+def _get_telegram_bots(c: dict) -> list[dict]:
+    bots = c.get("telegram_bots")
+    if isinstance(bots, list) and len(bots) > 0:
+        return [_normalize_bot(b, i + 1) for i, b in enumerate(bots)]
+    legacy_token = str(c.get("telegram_bot_token") or "").strip()
+    legacy_chat = str(c.get("telegram_chat_id") or "").strip()
+    if legacy_token or legacy_chat:
+        return [
+            _normalize_bot(
+                {
+                    "name": "Bot 1",
+                    "enabled": True,
+                    "bot_token": legacy_token,
+                    "chat_id": legacy_chat,
+                    "send_offset_seconds": 0,
+                    "message": c.get("telegram_message"),
+                    "heads_up_seconds": c.get("telegram_heads_up_seconds"),
+                    "heads_up_message": c.get("telegram_heads_up_message"),
+                    "nag_minutes": c.get("telegram_nag_minutes"),
+                    "nag_message": c.get("telegram_nag_message"),
+                },
+                1,
+            )
+        ]
+    return []
+
+
+def _sync_ankiweb_only() -> None:
+    """Syncs collection and media with AnkiWeb without triggering AnkiHub's wrapper on _sync_collection_and_media."""
+    try:
+        import inspect
+        import aqt.sync
+
+        if mw is None or not getattr(mw, "col", None):
+            return
+        if hasattr(mw, "_can_sync_unattended") and not mw._can_sync_unattended():
+            return
+        if getattr(mw, "media_syncer", None) and mw.media_syncer.is_syncing():
+            return
+        if getattr(mw, "pm", None) is None or mw.pm.sync_auth() is None:
+            return
+
+        remote_cls = getattr(aqt.sync, "RemoteCollectionChanges", None)
+        remote_changes = remote_cls() if callable(remote_cls) else None
+
+        def note_remote_collection_changes(changes) -> None:
+            nonlocal remote_changes
+            remote_changes = changes
+
+        def finish_sync() -> None:
+            try:
+                if hasattr(mw, "_refresh_after_sync"):
+                    mw._refresh_after_sync()
+                pomo.push()
+            except Exception:
+                pass
+
+        def on_collection_sync_finished() -> None:
+            try:
+                if getattr(mw, "col", None):
+                    mw.col.models._clear_cache()
+                gui_hooks.sync_did_finish()
+                if hasattr(mw, "reset"):
+                    mw.reset()
+                if remote_changes is not None and getattr(remote_changes, "collection_changed", False):
+                    try:
+                        from aqt import rwkv_scheduler
+
+                        if hasattr(rwkv_scheduler, "refresh_rwkv_state_after_sync"):
+                            rwkv_scheduler.refresh_rwkv_state_after_sync(mw, finish_sync)
+                            return
+                    except Exception:
+                        pass
+                finish_sync()
+            except Exception:
+                pass
+
+        gui_hooks.sync_will_start()
+        sig = inspect.signature(aqt.sync.sync_collection)
+        if "on_remote_collection_changes" in sig.parameters and remote_cls is not None:
+            aqt.sync.sync_collection(
+                mw,
+                on_done=on_collection_sync_finished,
+                on_remote_collection_changes=note_remote_collection_changes,
+            )
+        else:
+            aqt.sync.sync_collection(mw, on_done=on_collection_sync_finished)
+    except Exception:
+        pass
+
+
+_was_break_covered: bool = False
+
+
+def _sync_reviewer_lock(preview: dict | None = None) -> None:
+    """Locks reviewer controls and shortcuts while the break screen cover is active."""
+    global _was_break_covered
+    if mw is None:
+        return
+    in_review = getattr(mw, "state", None) == "review"
+    p = globals().get("pomo")
+    covered = bool(in_review and p is not None and p.is_break_covered(preview))
+    was_covered = _was_break_covered
+    _was_break_covered = covered
+    allow_undo = (not covered) or bool(p is not None and p.is_tolerance_active())
+
+    bottom = getattr(mw, "bottomWeb", None)
+    if bottom is not None:
+        try:
+            # Never call QWebEngineView.setEnabled(False) on macOS: re-enabling it can leave
+            # Chromium input/clicks unresponsive until focus leaves and re-enters the view.
+            if not bottom.isEnabled():
+                bottom.setEnabled(True)
+            if covered:
+                bottom.eval(
+                    "if(document.body){document.body.style.pointerEvents='none';document.body.style.opacity='0.45';}"
+                )
+            else:
+                bottom.eval(
+                    "if(document.body){document.body.style.pointerEvents='';document.body.style.opacity='';}"
+                )
+        except Exception:
+            pass
+
+    for scut in getattr(mw, "stateShortcuts", None) or []:
+        try:
+            if not scut.isEnabled():
+                scut.setEnabled(True)
+        except Exception:
+            pass
+
+    form = getattr(mw, "form", None)
+    act_undo = getattr(form, "actionUndo", None) if form is not None else None
+    if act_undo is not None:
+        try:
+            if covered and not allow_undo:
+                act_undo.setEnabled(False)
+            elif hasattr(mw, "update_undo_actions"):
+                mw.update_undo_actions()
+            elif getattr(mw, "col", None):
+                act_undo.setEnabled(bool(mw.col.undo_status().undo))
+        except Exception:
+            pass
+
+    if in_review and not covered:
+        rev = getattr(mw, "reviewer", None)
+        if rev is not None:
+            if not getattr(rev, "_states_mutated", True):
+                rev._states_mutated = True
+            if was_covered:
+                if getattr(rev, "card", None) is None:
+                    QTimer.singleShot(
+                        0,
+                        lambda: (
+                            mw.moveToState("overview")
+                            if getattr(mw, "state", None) == "review"
+                            and getattr(getattr(mw, "reviewer", None), "card", None) is None
+                            else None
+                        ),
+                    )
+                else:
+                    try:
+                        if getattr(rev, "state", "") == "answer" and hasattr(rev, "_showEaseButtons"):
+                            rev._showEaseButtons()
+                        elif hasattr(rev, "_showAnswerButton"):
+                            rev._showAnswerButton()
+                    except Exception:
+                        pass
+                    web = getattr(rev, "web", None)
+                    if web is not None:
+                        try:
+                            web.setFocus()
+                        except Exception:
+                            pass
+
+
+# --------------------------------------------------------------------------- timer
+
+
+class Pomodoro:
+    def __init__(self) -> None:
+        self.mode = FOCUS
+        self.running = False
+        self.user_paused = False
+        self.completed = 0
+        self.cards_done = 0
+        self.total = self.length(FOCUS)
+        self.remaining = self.total
+        self.ends_at = 0.0
+        self.picker = messages.Picker()
+        self.message: dict | None = None
+        self.session = stats.SessionStats()
+        self.coach = coach.Coach(COACH_FILE)
+        self.history: list = []  # messages shown this break, for the ‹ › arrows
+        self.hindex = 0
+
+        # Break tolerance window (Undo-only window before break timer starts)
+        self.tolerance_active = False
+        self.tolerance_ends_at = 0.0
+        self._tolerance_auto_start = True
+        self._pre_break_snapshot: dict | None = None
+        self._undo_in_flight = False
+        self._pending_natural_break = False
+        self._break_space_taps: list[float] = []
+
+        # Post-break overtime / blinking 0:00 state
+        self.break_expired = False
+        self.expired_action = "return"
+        self.expired_at = 0.0
+
+        # Multi-bot Telegram state
+        self._tg_sent_this_break: set = set()
+        self._tg_post_timers: list[QTimer] = []
+
+        # Daily persistent state & log
+        self.today_log: list[dict] = []
+        self._loaded_day: str = ""
+        self._focus_started_at: float = time.time()
+
+        self.ticker = QTimer(mw)
+        self.ticker.setInterval(500)
+        self.ticker.timeout.connect(self._tick)
+
+        self.tolerance_timer = QTimer(mw)
+        self.tolerance_timer.setInterval(200)
+        self.tolerance_timer.timeout.connect(self._tick_tolerance)
+
+        self.load_state()
+
+    def load_state(self) -> None:
+        day = _study_day_key()
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+
+        if data.get("day") == day:
+            self._loaded_day = day
+            self.completed = max(0, int(data.get("completed") or 0))
+            self.cards_done = max(0, int(data.get("cards_done") or 0))
+            self.session.from_dict(data.get("session_stats") or {})
+            raw_log = data.get("today_log")
+            self.today_log = list(raw_log) if isinstance(raw_log, list) else []
+            try:
+                self._focus_started_at = float(data.get("focus_started_at") or time.time())
+            except (TypeError, ValueError):
+                self._focus_started_at = time.time()
+            c = conf()
+            if not c.get("card_mode") and self.mode == FOCUS and not self.running:
+                try:
+                    rem = float(data.get("focus_remaining") or 0)
+                    focus_len = self.length(FOCUS)
+                    if 0 < rem <= focus_len:
+                        self.total = focus_len
+                        self.remaining = rem
+                except (TypeError, ValueError):
+                    pass
+        else:
+            self._loaded_day = day
+            self.completed = 0
+            self.cards_done = 0
+            self.session.reset()
+            self.today_log = []
+            self._focus_started_at = time.time()
+            if self.mode == FOCUS and not self.running:
+                self.total = self.length(FOCUS)
+                self.remaining = self.total
+            self.save_state()
+
+    def _ensure_same_day(self) -> None:
+        day = _study_day_key()
+        if self._loaded_day and day != self._loaded_day:
+            self._loaded_day = day
+            self.completed = 0
+            self.cards_done = 0
+            self.session.reset()
+            self.today_log = []
+            self._focus_started_at = time.time()
+            if self.mode == FOCUS and not self.running:
+                self.total = self.length(FOCUS)
+                self.remaining = self.total
+
+    def save_state(self) -> None:
+        day = _study_day_key()
+        if not self._loaded_day:
+            self._loaded_day = day
+        focus_rem = (
+            self.left()
+            if self.mode == FOCUS
+            else self.length(FOCUS)
+        )
+        payload = {
+            "day": self._loaded_day,
+            "completed": int(self.completed),
+            "cards_done": int(self.cards_done) if self.mode == FOCUS else 0,
+            "focus_remaining": round(float(focus_rem), 2),
+            "focus_started_at": self._focus_started_at,
+            "session_stats": self.session.to_dict() if self.mode == FOCUS else {},
+            "today_log": list(self.today_log),
+        }
+        try:
+            os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+            tmp = STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp, STATE_FILE)
+        except OSError:
+            pass
+
+    def clear_today_log(self) -> None:
+        self.today_log = []
+        self.save_state()
+        self.push()
+
+    # ---- helpers
+    @staticmethod
+    def length(mode: str) -> float:
+        c = conf()
+        key = {
+            FOCUS: "focus_minutes",
+            SHORT: "short_break_minutes",
+            LONG: "long_break_minutes",
+        }[mode]
+        return max(1, int(c[key])) * 60.0
+
+    def left(self) -> float:
+        if self.running:
+            return max(0.0, self.ends_at - time.time())
+        return self.remaining
+
+    def is_break_covered(self, preview: dict | None = None) -> bool:
+        c = conf()
+        if preview:
+            c.update(preview)
+        return _praying() or (self.mode != FOCUS and bool(c.get("break_screen")))
+
+    def is_tolerance_active(self) -> bool:
+        return bool((self.tolerance_active or self._undo_in_flight) and self.mode != FOCUS and not _praying())
+
+    def _end_tolerance_early(self) -> None:
+        self._break_space_taps.clear()
+        if self.tolerance_active or self._undo_in_flight:
+            self.tolerance_timer.stop()
+            self.tolerance_active = False
+            self._undo_in_flight = False
+            self._pre_break_snapshot = None
+
+    def register_break_space_press(self, now: float | None = None) -> bool:
+        """Skips the break after 3 rapid Spacebar taps (and triggers break sync if still in tolerance)."""
+        c = conf()
+        if not c.get("triple_space_skip", True):
+            return False
+        if self.mode == FOCUS or _praying() or not c.get("break_screen"):
+            return False
+        t = time.monotonic() if now is None else float(now)
+        if self._break_space_taps and (t - self._break_space_taps[-1]) > 0.55:
+            self._break_space_taps = [t]
+        else:
+            self._break_space_taps.append(t)
+        if len(self._break_space_taps) < 3:
+            return False
+        self._break_space_taps.clear()
+        should_sync = bool(self.tolerance_active and c.get("auto_sync_on_break"))
+        if self.break_expired:
+            self.dismiss_expired_break()
+        else:
+            self.skip()
+        if should_sync:
+            QTimer.singleShot(50, _sync_ankiweb_only)
+        return True
+
+    def _consume_pending_natural_break(self) -> None:
+        if not self._pending_natural_break:
+            return
+        self._pending_natural_break = False
+        if self.mode == FOCUS:
+            self._advance(natural=True)
+
+    def cancel_post_break_telegram(self) -> None:
+        while self._tg_post_timers:
+            t = self._tg_post_timers.pop()
+            try:
+                t.stop()
+                t.deleteLater()
+            except Exception:
+                pass
+
+    # ---- controls
+    def start(self, by_user: bool = False) -> None:
+        if _praying():
+            if by_user:
+                tooltip("Paused for prayer", period=1500)
+            return
+        if self.mode != FOCUS and self.break_expired:
+            return
+        if self.mode == FOCUS and conf().get("card_mode"):
+            self.push()
+            return
+        if by_user:
+            self._end_tolerance_early()
+            self.user_paused = False
+        if self.running:
+            return
+        if self.mode == FOCUS and self.remaining >= self.total - 0.5 and self.cards_done == 0:
+            self._focus_started_at = time.time()
+        self.ends_at = time.time() + self.remaining
+        self.running = True
+        self.ticker.start()
+        self.push()
+
+    # ---- break messages
+    def new_message(self, c: dict) -> None:
+        # Long breaks open with a get-up-and-move prompt; the › arrow moves on to the usual mix.
+        if self.mode == LONG and (c.get("message_mode") or "mix") != "off":
+            self.message = self.picker.body()
+        else:
+            self.message = self.picker.pick(c)
+        self.history = [self.message] if self.message else []
+        self.hindex = 0
+
+    def next_message(self) -> None:
+        if self.mode == FOCUS or not self.history:
+            return
+        if self.hindex < len(self.history) - 1:
+            self.hindex += 1
+        else:
+            nxt = self.picker.pick(conf())
+            if not nxt:
+                return
+            self.history = (self.history + [nxt])[-30:]
+            self.hindex = len(self.history) - 1
+        self.message = self.history[self.hindex]
+        self.push()
+
+    def prev_message(self) -> None:
+        if self.mode == FOCUS or self.hindex <= 0:
+            return
+        self.hindex -= 1
+        self.message = self.history[self.hindex]
+        self.push()
+
+    def locked(self, c: dict | None = None) -> bool:
+        """Focus is running and the user has switched pausing off."""
+        c = c or conf()
+        if c.get("card_mode"):
+            return False
+        return self.mode == FOCUS and self.running and not c["allow_pause"]
+
+    def pause(self, by_user: bool = False) -> None:
+        if self.mode == FOCUS and conf().get("card_mode"):
+            return
+        if self.mode != FOCUS and self.break_expired:
+            return
+        if by_user and self.running and self.mode == FOCUS:
+            c = conf()
+            if not c["allow_pause"]:
+                tooltip("Pausing is off for focus sessions", period=1800)
+                return
+            if c["pause_penalty"]:
+                extra = max(1, int(c["pause_penalty_minutes"])) * 60
+                self.ends_at += extra
+                self.total += extra
+                tooltip(f"+{extra // 60} min added to this session", period=2200)
+        if by_user:
+            self.user_paused = True
+        if not self.running:
+            return
+        self.remaining = self.left()
+        self.running = False
+        self.ticker.stop()
+        self.save_state()
+        self.push()
+
+    def toggle(self) -> None:
+        if self.mode == FOCUS and conf().get("card_mode"):
+            return
+        if self.mode != FOCUS and self.break_expired:
+            return
+        if self.running:
+            self.pause(by_user=True)
+        else:
+            self.start(by_user=True)
+
+    def _blocked(self) -> bool:
+        c = conf()
+        if c.get("card_mode"):
+            return False
+        if self.mode == FOCUS and not c["allow_pause"] and self.running:
+            tooltip("Pausing is off, so the session can't be restarted or skipped", period=2200)
+            return True
+        return False
+
+    def restart_phase(self) -> None:
+        if self._blocked():
+            return
+        self._pending_natural_break = False
+        self._end_tolerance_early()
+        self.break_expired = False
+        self.expired_at = 0.0
+        self.cancel_post_break_telegram()
+        if self.mode == FOCUS and conf().get("card_mode"):
+            self.cards_done = 0
+            self.session.reset()
+            self.coach.reset()
+            self._focus_started_at = time.time()
+            self.running = False
+            self.ticker.stop()
+            self.save_state()
+            self.push()
+            return
+        self.running = False
+        self.ticker.stop()
+        self._tg_sent_this_break = set()
+        self.total = self.length(self.mode)
+        self.remaining = self.total
+        if self.mode == FOCUS:
+            self._focus_started_at = time.time()
+        self.user_paused = True
+        self.save_state()
+        self.push()
+
+    def reset_cycle(self) -> None:
+        if self._blocked():
+            return
+        self._pending_natural_break = False
+        self._end_tolerance_early()
+        self.break_expired = False
+        self.expired_at = 0.0
+        self.cancel_post_break_telegram()
+        self.session.reset()
+        self.coach.reset()
+        self.mode = FOCUS
+        self.completed = 0
+        self.cards_done = 0
+        self._focus_started_at = time.time()
+        self.restart_phase()
+        tooltip("Pomodoro cycle reset", period=1500)
+
+    def skip(self) -> None:
+        if self._blocked():
+            return
+        self._pending_natural_break = False
+        self._end_tolerance_early()
+        self.break_expired = False
+        self.expired_at = 0.0
+        self._advance(natural=False)
+
+    # ---- internals
+    def _tick_tolerance(self) -> None:
+        if self._undo_in_flight:
+            return
+        if not self.tolerance_active or self.mode == FOCUS:
+            self.tolerance_timer.stop()
+            self.tolerance_active = False
+            return
+        if time.time() >= self.tolerance_ends_at:
+            self.tolerance_timer.stop()
+            self.tolerance_active = False
+            self._pre_break_snapshot = None
+            c = conf()
+            if c.get("auto_sync_on_break"):
+                QTimer.singleShot(50, _sync_ankiweb_only)
+            if self._tolerance_auto_start:
+                self.start()
+            else:
+                self.push()
+
+    def revert_break_on_undo(self) -> None:
+        """Called when the user triggers Undo during the break start tolerance window."""
+        self._pending_natural_break = False
+        self.tolerance_timer.stop()
+        self.tolerance_active = False
+        self._undo_in_flight = False
+        self.break_expired = False
+        self.expired_at = 0.0
+        self.running = False
+        self.ticker.stop()
+        self.cancel_post_break_telegram()
+
+        snap = self._pre_break_snapshot or {}
+        self._pre_break_snapshot = None
+        if snap.get("logged_session") and self.today_log:
+            self.today_log.pop()
+        self.mode = FOCUS
+        self.completed = int(snap.get("completed", max(0, self.completed - 1)))
+        self.session.undo()
+
+        c = conf()
+        if c.get("card_mode"):
+            prev_cards = int(snap.get("cards_done", max(1, int(c.get("card_target") or 20))))
+            self.cards_done = max(0, prev_cards - 1)
+            self.total = self.length(FOCUS)
+            self.remaining = self.total
+            self.save_state()
+            self.push()
+        else:
+            self.total = float(snap.get("total") or self.length(FOCUS))
+            self.remaining = max(5.0, float(snap.get("remaining") or 5.0))
+            self.save_state()
+            if snap.get("was_running", True):
+                self.start()
+            else:
+                self.push()
+        tooltip("Last review undone — back to your focus session", period=2000)
+
+    def dismiss_expired_break(self) -> None:
+        """Called when the user clicks anywhere on the expired break screen (blinking 0:00 or stopwatch)."""
+        if self.mode == FOCUS or not self.break_expired:
+            return
+        self.break_expired = False
+        self.expired_at = 0.0
+        self._end_tolerance_early()
+        self.cancel_post_break_telegram()
+
+        c = conf()
+        self.mode = FOCUS
+        self.cards_done = 0
+        self.session.reset()
+        self.coach.reset()
+        self._focus_started_at = time.time()
+        self.running = False
+        self.ticker.stop()
+        self.total = self.length(FOCUS)
+        self.remaining = self.total
+        self.user_paused = False
+        self.save_state()
+
+        auto = bool(c["auto_start_focus"]) and not bool(c.get("card_mode"))
+        if auto:
+            self.start()
+        else:
+            self.push()
+
+    def _tick(self) -> None:
+        if self.running and time.time() >= self.ends_at:
+            if self.mode != FOCUS:
+                c = conf()
+                end_action = c.get("break_end_action") or "return"
+                if c.get("break_screen") and end_action in ("blink", "stopwatch"):
+                    self.running = False
+                    self.remaining = 0.0
+                    self.ticker.stop()
+                    self.break_expired = True
+                    self.expired_action = end_action
+                    self.expired_at = time.time()
+                    if c["chime"] and self._reviewer_web() is not None:
+                        self._eval("window.SteadyPomo && SteadyPomo.chime()")
+                    self._on_break_ended_naturally(c)
+                    self.push()
+                    return
+            self._advance(natural=True)
+            return
+        if self.running and self.mode != FOCUS:
+            c = conf()
+            if c.get("telegram_enabled"):
+                left_sec = self.left()
+                for idx, bot in enumerate(_get_telegram_bots(c)):
+                    if not bot.get("enabled"):
+                        continue
+                    heads_up = int(bot.get("heads_up_seconds") or 0)
+                    if (
+                        heads_up > 0
+                        and (idx, "heads_up") not in self._tg_sent_this_break
+                        and left_sec <= heads_up
+                    ):
+                        self._tg_sent_this_break.add((idx, "heads_up"))
+                        self._send_bot_message(
+                            bot,
+                            bot.get("heads_up_message") or DEFAULTS["telegram_heads_up_message"],
+                            c,
+                            {"seconds_left": int(math.ceil(left_sec))},
+                        )
+                    offset = int(bot.get("send_offset_seconds") or 0)
+                    if (
+                        offset < 0
+                        and (idx, "main") not in self._tg_sent_this_break
+                        and left_sec <= abs(offset)
+                    ):
+                        self._tg_sent_this_break.add((idx, "main"))
+                        self._send_bot_message(
+                            bot,
+                            bot.get("message") or DEFAULTS["telegram_message"],
+                            c,
+                            {"seconds_left": int(math.ceil(left_sec))},
+                        )
+        elif self.running and self.mode == FOCUS and conf()["focus_coach"] and not conf().get("card_mode"):
+            if self.coach.near_end(self.session.review_log, self.left()):
+                self.push()
+
+    # ---- focus coach
+    def coach_after_answer(self) -> None:
+        c = conf()
+        if c.get("card_mode") or not (c["focus_coach"] and self.running and self.mode == FOCUS):
+            return
+        elapsed = self.total - self.left()
+        if self.coach.after_answer(self.session.review_log, elapsed, can_break=bool(c["allow_pause"])):
+            self.push()
+
+    def break_now(self) -> None:
+        if self.mode != FOCUS or _praying():
+            return
+        self.coach.dismiss()
+        self._advance(natural=True)
+
+    def extend_focus(self) -> None:
+        if self.mode != FOCUS or not self.running or conf().get("card_mode"):
+            return
+        extra = coach.EXTEND_MINUTES * 60
+        self.ends_at += extra
+        self.total += extra
+        self.coach.extend()
+        tooltip(f"+{coach.EXTEND_MINUTES} min. Keep going.", period=1800)
+        self.push()
+
+    def nudge_off(self) -> None:
+        self.coach.dismiss()
+        self.push()
+
+    def _advance(self, natural: bool) -> None:
+        c = conf()
+        self._pending_natural_break = False
+        self._ensure_same_day()
+        self._end_tolerance_early()
+        self.break_expired = False
+        self.expired_at = 0.0
+        self.cancel_post_break_telegram()
+        finished = self.mode
+        if finished == FOCUS:
+            snap = {
+                "completed": self.completed,
+                "cards_done": self.cards_done,
+                "total": self.total,
+                "remaining": self.left(),
+                "was_running": self.running,
+                "logged_session": False,
+            }
+            if not c.get("card_mode"):
+                self.coach.finish(self.session.review_log, self.total / 60)
+            self.completed += 1
+            every = max(1, int(c["sessions_before_long_break"]))
+            nxt = LONG if self.completed % every == 0 else SHORT
+            auto = bool(c["auto_start_breaks"])
+
+            cards_count = sum(self.session.buttons)
+            if natural or cards_count > 0 or self.cards_done > 0:
+                ret = stats._pct(self.session.reviews_passed, self.session.reviews)
+                per_card = round(self.session.ms / 1000 / cards_count) if cards_count else None
+                now_dt = datetime.now()
+                start_ts = self.session.started_at or self._focus_started_at or time.time()
+                dur_sec = max(1, int(round(time.time() - start_ts)))
+                self.today_log.append(
+                    {
+                        "num": self.completed,
+                        "cycle_pos": (self.completed - 1) % every + 1,
+                        "cycle_len": every,
+                        "started_at": clock(datetime.fromtimestamp(start_ts)),
+                        "ended_at": clock(now_dt),
+                        "duration_sec": dur_sec,
+                        "mode": "cards" if c.get("card_mode") else "timer",
+                        "cards": self.cards_done if c.get("card_mode") else cards_count,
+                        "target": max(1, int(c.get("card_target") or 20))
+                        if c.get("card_mode")
+                        else int(c.get("focus_minutes") or 25),
+                        "retention": ret,
+                        "per_card": per_card,
+                        "again": self.session.buttons[0],
+                        "hard": self.session.buttons[1],
+                        "good": self.session.buttons[2],
+                        "easy": self.session.buttons[3],
+                        "new": self.session.new,
+                        "break_kind": nxt,
+                    }
+                )
+                snap["logged_session"] = True
+            if natural:
+                self._pre_break_snapshot = snap
+        else:
+            nxt = FOCUS
+            auto = bool(c["auto_start_focus"]) and not bool(c.get("card_mode"))
+
+        self.mode = nxt
+        if nxt != FOCUS:
+            self._tg_sent_this_break = set()
+            self.new_message(c)
+        else:
+            self.cards_done = 0
+            self.session.reset()  # a fresh focus session gets fresh stats
+            self.coach.reset()
+            self._focus_started_at = time.time()
+        self.running = False
+        self.ticker.stop()
+        self.total = self.length(nxt)
+        self.remaining = self.total
+        self.user_paused = False
+        self.save_state()
+
+        if natural and finished == FOCUS and nxt != FOCUS:
+            tol_secs = max(0, int(c.get("break_tolerance_seconds", 5)))
+            if tol_secs > 0 and c.get("break_screen"):
+                self.tolerance_active = True
+                self.tolerance_ends_at = time.time() + tol_secs
+                self._tolerance_auto_start = bool(auto)
+                self.tolerance_timer.start()
+                self.push()
+                self._notify(finished, nxt, bool(auto), c)
+                return
+            else:
+                self._pre_break_snapshot = None
+                if c.get("auto_sync_on_break"):
+                    QTimer.singleShot(50, _sync_ankiweb_only)
+
+        # Start automatically if configured (including when skipping manually to a break).
+        if auto and (natural or nxt != FOCUS):
+            self.start()
+        else:
+            self.push()
+
+        if natural:
+            self._notify(finished, nxt, bool(auto), c)
+            if finished != FOCUS and nxt == FOCUS:
+                self._on_break_ended_naturally(c)
+
+    def _telegram_context(self, c: dict, extra: dict | None = None) -> dict:
+        name = (c.get("your_name") or "").strip() or "there"
+        card_mode = bool(c.get("card_mode"))
+        card_target = max(1, int(c.get("card_target") or 20))
+        focus_mins = max(1, int(c.get("focus_minutes") or 25))
+        target_str = f"{card_target} cards" if card_mode else f"{focus_mins} min"
+        every = max(1, int(c.get("sessions_before_long_break") or 4))
+        done = self.completed % every
+        if done == 0 and self.completed > 0:
+            done = every
+        cards_left = 0
+        try:
+            if getattr(mw, "col", None):
+                cards_left = sum(mw.col.sched.counts())
+        except Exception:
+            pass
+        ctx = {
+            "name": name,
+            "target": target_str,
+            "sessions_done": done,
+            "cycle": every,
+            "cards_left": cards_left,
+            "nag_minutes": 0,
+            "seconds_left": 0,
+        }
+        if extra:
+            ctx.update(extra)
+        return ctx
+
+    def _send_bot_message(
+        self, bot: dict, template: str, c: dict, extra: dict | None = None
+    ) -> None:
+        token = str(bot.get("bot_token") or "").strip()
+        chat_id = str(bot.get("chat_id") or "").strip()
+        tmpl = str(template or "").strip()
+        if not (token and chat_id and tmpl):
+            return
+        ctx_extra = {"nag_minutes": int(bot.get("nag_minutes") or 0)}
+        if extra:
+            ctx_extra.update(extra)
+        text = tg.format_message(tmpl, self._telegram_context(c, ctx_extra))
+        if text:
+            tg.send_message_async(token, chat_id, text)
+
+    def _schedule_post_break_bot(self, delay_ms: int, bot: dict, template: str) -> None:
+        t = QTimer(mw)
+        t.setSingleShot(True)
+
+        def fire() -> None:
+            if t in self._tg_post_timers:
+                self._tg_post_timers.remove(t)
+            t.deleteLater()
+            if _praying():
+                return
+            c_now = conf()
+            if not c_now.get("telegram_enabled"):
+                return
+            self._send_bot_message(bot, template, c_now)
+
+        t.timeout.connect(fire)
+        self._tg_post_timers.append(t)
+        t.start(max(100, int(delay_ms)))
+
+    def _on_break_ended_naturally(self, c: dict) -> None:
+        self.cancel_post_break_telegram()
+        if not c.get("telegram_enabled"):
+            return
+        for idx, bot in enumerate(_get_telegram_bots(c)):
+            if not bot.get("enabled"):
+                continue
+            token = str(bot.get("bot_token") or "").strip()
+            chat_id = str(bot.get("chat_id") or "").strip()
+            if not (token and chat_id):
+                continue
+            offset = int(bot.get("send_offset_seconds") or 0)
+            msg_tmpl = str(bot.get("message") or DEFAULTS["telegram_message"]).strip()
+            if offset <= 0:
+                if (idx, "main") not in self._tg_sent_this_break and msg_tmpl:
+                    self._tg_sent_this_break.add((idx, "main"))
+                    self._send_bot_message(bot, msg_tmpl, c)
+            else:
+                if msg_tmpl:
+                    self._schedule_post_break_bot(offset * 1000, bot, msg_tmpl)
+
+            nag_mins = int(bot.get("nag_minutes") or 0)
+            nag_tmpl = str(bot.get("nag_message") or DEFAULTS["telegram_nag_message"]).strip()
+            if nag_mins > 0 and nag_tmpl:
+                self._schedule_post_break_bot(nag_mins * 60 * 1000, bot, nag_tmpl)
+
+    def _notify(self, finished: str, nxt: str, auto: bool, c: dict) -> None:
+        in_review = self._reviewer_web() is not None
+        if c["chime"] and in_review:
+            self._eval("window.SteadyPomo && SteadyPomo.chime()")
+
+        mins = int(self.total // 60)
+        name = (c.get("your_name") or "").strip()
+        if finished == FOCUS:
+            msg = f"Focus done{', ' + name if name else ''}. {PHASE_NAMES[nxt]}: {mins} min"
+            if not auto:
+                msg += " (press start when you're ready)"
+        else:
+            if c.get("card_mode"):
+                msg = f"Break over. Back to it ({max(1, int(c.get('card_target') or 20))} cards)"
+            else:
+                msg = "Break over. Back to it" if auto else "Break over. Click the timer to start focusing"
+        # With the break cover showing, the cover already says it; stay quiet.
+        if not (in_review and c["break_screen"] and nxt != FOCUS):
+            tooltip(msg, period=3500)
+
+    def _reviewer_web(self):
+        if mw.state != "review" or not getattr(mw, "reviewer", None):
+            return None
+        return getattr(mw.reviewer, "web", None)
+
+    def _eval(self, js: str) -> None:
+        web = self._reviewer_web()
+        if web is not None:
+            web.eval(js)
+
+    def payload(self, preview: dict | None = None) -> dict:
+        c = conf()
+        if preview:
+            c.update(preview)
+        card_mode = bool(c.get("card_mode"))
+        card_target = max(1, int(c.get("card_target") or 20))
+        position = c["position"]
+        thread_pos = "top" if c.get("thread_position") == "top" else "bottom"
+        custom = _valid_custom(c.get("custom_position"))
+        message = None
+        if self.mode != FOCUS:
+            if self.message is None:
+                self.new_message(c)
+            message = messages.render(self.message, c.get("your_name") or "")
+            message["can_prev"] = self.hindex > 0
+        if position == "custom" and not custom:
+            position = DEFAULTS["position"]
+        is_expired = bool(self.break_expired and self.mode != FOCUS)
+        expired_mode = (c.get("break_end_action") or "return") if is_expired else ""
+        if is_expired and expired_mode not in ("blink", "stopwatch"):
+            expired_mode = self.expired_action if self.expired_action in ("blink", "stopwatch") else "stopwatch"
+        return {
+            "mode": self.mode,
+            "card_mode": card_mode,
+            "cards_done": self.cards_done,
+            "card_target": card_target,
+            "running": self.running,
+            "remaining": round(self.left(), 2),
+            "total": self.total,
+            "completed": self.completed,
+            "cycle": max(1, int(c["sessions_before_long_break"])),
+            "position": position,
+            "thread_position": thread_pos,
+            "custom": custom,
+            "draggable": bool(c["draggable"]),
+            "scale": max(50, min(300, int(c["size"]))) / 100.0,
+            "glow_scale": max(25, min(200, int(c.get("glow_size", 100)))) / 100.0,
+            "focus_color": _valid_color(c.get("focus_color")),
+            "break_color": _valid_color(c.get("break_color")),
+            "overtime_color": _valid_color(c.get("overtime_color")) or DEFAULTS["overtime_color"],
+            "opacity": max(5, min(100, int(c["idle_opacity"]))) / 100.0,
+            "show_time": bool(c["show_time"]),
+            "show_thread": bool(c["show_thread"]),
+            "break_screen": bool(c["break_screen"]),
+            "tolerance": bool(self.is_tolerance_active()),
+            "expired": is_expired,
+            "expired_mode": expired_mode,
+            "expired_elapsed": round(max(0.0, time.time() - self.expired_at), 2)
+            if (is_expired and self.expired_at > 0)
+            else 0.0,
+            "message": message,
+            "stats": self.session.payload(
+                mw.col, self.length(FOCUS), card_mode=card_mode, card_target=card_target
+            )
+            if self.mode != FOCUS and c["break_stats"] and getattr(mw, "col", None)
+            else None,
+            "today_log": self.today_log[-16:] if self.mode != FOCUS else [],
+            "game_on": bool(c["break_games"]) and bool(c["break_screen"]),
+            "night": night_mode(),
+            "locked": self.mode == FOCUS and self.running and not c["allow_pause"] and not card_mode,
+            "nudge": self.coach.nudge
+            if self.mode == FOCUS and c["focus_coach"] and not card_mode and not _praying()
+            else None,
+            "coach_line": self.coach.line(self.mode == LONG)
+            if self.mode != FOCUS and c["focus_coach"] and not card_mode
+            else "",
+            "prayer": guard.payload() if "guard" in globals() else {"active": False, "note": ""},
+            "sound": {
+                "kind": c.get("sound") or "off",
+                "volume": max(0, min(100, int(c.get("sound_volume") or 0))),
+                "during": c.get("sound_during") or "breaks",
+                # While Settings is open, play the chosen sound so you can hear it and set the volume.
+                "preview": bool(preview) and (c.get("sound") or "off") != "off",
+            },
+        }
+
+    def push(self, preview: dict | None = None) -> None:
+        data = json.dumps(self.payload(preview))
+        fix_opacity = (
+            "if(document.body){document.body.style.opacity='1';document.body.style.transition='opacity 0s';}"
+            if self.is_break_covered(preview)
+            else ""
+        )
+        self._eval(f"{fix_opacity}window.SteadyPomo && SteadyPomo.sync({data})")
+        _sync_reviewer_lock(preview)
+        _refresh_menu(preview)
+
+
+def _valid_color(value) -> str:
+    if isinstance(value, str) and value.strip():
+        col = QColor(value.strip())
+        if col.isValid():
+            return col.name()
+    return ""
+
+
+def _valid_custom(value):
+    try:
+        h, v = value["h"], value["v"]
+        x, y = float(value["x"]), float(value["y"])
+    except (TypeError, KeyError, ValueError):
+        return None
+    if h not in ("left", "right") or v not in ("top", "bottom"):
+        return None
+    return {"h": h, "v": v, "x": max(0.0, min(1.0, x)), "y": max(0.0, min(1.0, y))}
+
+
+def save_dragged_position(h: str, x: str, v: str, y: str) -> None:
+    custom = _valid_custom({"h": h, "x": x, "v": v, "y": y})
+    if not custom:
+        return
+    c = conf()
+    c["position"] = "custom"
+    c["custom_position"] = custom
+    mw.addonManager.writeConfig(ADDON, c)
+    pomo.push()
+
+
+pomo = Pomodoro()
+
+
+# --------------------------------------------------------------------------- prayer breaks
+
+
+class PrayerGuard:
+    """Watches the clock and pauses reviewing at prayer times (only when switched on)."""
+
+    def __init__(self) -> None:
+        self.active: dict | None = None
+        self.resume = False
+        self.note = ""
+        self.done: set = set()
+        self.warned: set = set()
+        self._cache: dict = {}
+        self.timer = QTimer(mw)
+        self.timer.setInterval(2000)
+        self.timer.timeout.connect(self.check)
+        self.timer.start()
+
+    # ---- settings helpers
+    @staticmethod
+    def location(c: dict):
+        try:
+            lat = float(c.get("prayer_latitude"))
+            lng = float(c.get("prayer_longitude"))
+        except (TypeError, ValueError):
+            return None
+        if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+            return None
+        return lat, lng
+
+    def enabled(self, c: dict) -> bool:
+        return bool(c.get("prayer_breaks")) and self.location(c) is not None
+
+    def times_for(self, day, c: dict) -> list:
+        """[(prayer, adhan time incl. fine-tuning)] for one day, in local time."""
+        where = self.location(c)
+        if where is None:
+            return []
+        key = (day, json.dumps({k: c.get(k) for k in PRAYER_CALC_KEYS}, sort_keys=True))
+        if key in self._cache:
+            return self._cache[key]
+        raw = pt.calculate(
+            day,
+            where[0],
+            where[1],
+            c.get("prayer_method", "mwl"),
+            c.get("prayer_asr", "standard"),
+            None,
+            c.get("prayer_high_latitude", "middle"),
+        )
+        tweaks = c.get("prayer_adjust") or {}
+        out = []
+        for name in pt.PRAYERS:
+            t = raw.get(name)
+            if t is None:
+                continue
+            try:
+                t += timedelta(minutes=int(tweaks.get(name, 0)))
+            except (TypeError, ValueError):
+                pass
+            out.append((name, t))
+        if len(self._cache) > 12:
+            self._cache.clear()
+        self._cache[key] = out
+        return out
+
+    # ---- clock
+    def check(self) -> None:
+        c = conf()
+        if not self.enabled(c):
+            if self.active:
+                self.finish(quiet=True)
+            self._set_note("")
+            return
+
+        now = datetime.now().astimezone()
+        if self.active:
+            if now >= self.active["ends"]:
+                self.finish()
+            return
+
+        length = timedelta(minutes=max(1, int(c["prayer_break_minutes"])))
+        delay = timedelta(minutes=max(0, int(c["prayer_delay_minutes"])))
+        heads_up = timedelta(minutes=max(0, int(c["prayer_heads_up_minutes"])))
+        chosen = set(c.get("prayer_list") or [])
+        today = now.date()
+        note = ""
+
+        for day in (today - timedelta(days=1), today, today + timedelta(days=1)):
+            for name, adhan in self.times_for(day, c):
+                if name not in chosen:
+                    continue
+                start = adhan + delay
+                key = f"{day.isoformat()}:{name}"
+                if start <= now < start + length:
+                    if key not in self.done:
+                        self.begin(name, key, start + length)
+                        return
+                elif heads_up and start - heads_up <= now < start:
+                    label = pt.NAMES[name][0]
+                    mins = max(1, math.ceil((start - now).total_seconds() / 60))
+                    note = f"{label} in {mins} min"
+                    if key not in self.warned:
+                        self.warned.add(key)
+                        tooltip(f"{label} in {mins} min. Reviews pause at {clock(start)}.", period=4000)
+
+        self._set_note(note)
+
+    def _set_note(self, note: str) -> None:
+        if note != self.note:
+            self.note = note
+            pomo.push()
+
+    # ---- break lifecycle
+    def begin(self, name: str, key: str, ends: datetime) -> None:
+        c = conf()
+        self.done.add(key)
+        self.note = ""
+        self.active = {"name": name, "ends": ends}
+        self.resume = pomo.running
+        if pomo.running:
+            pomo.remaining = pomo.left()
+            pomo.running = False
+            pomo.ticker.stop()
+        if c["chime"] and pomo._reviewer_web() is not None:
+            pomo._eval("window.SteadyPomo && SteadyPomo.chime()")
+        mins = max(1, math.ceil((ends - datetime.now().astimezone()).total_seconds() / 60 - 0.05))
+        tooltip(f"{pt.NAMES[name][0]}: time to pray. Reviews are paused for {mins} min.", period=5000)
+        pomo.push()
+
+    def finish(self, quiet: bool = False) -> None:
+        self.active = None
+        resume, self.resume = self.resume, False
+        if resume:
+            pomo.start()
+        if not quiet:
+            tooltip("Welcome back" + (". Your timer is running again." if resume else "."), period=3000)
+        pomo.push()
+
+    def end_early(self) -> None:
+        if self.active and conf()["prayer_allow_end_early"]:
+            self.finish()
+
+    def payload(self) -> dict:
+        if not self.active:
+            return {"active": False, "note": self.note}
+        name = self.active["name"]
+        left = (self.active["ends"] - datetime.now().astimezone()).total_seconds()
+        return {
+            "active": True,
+            "name": pt.NAMES[name][0],
+            "arabic": pt.NAMES[name][1],
+            "remaining": round(max(0.0, left), 2),
+            "can_end": bool(conf()["prayer_allow_end_early"]),
+            "note": "",
+        }
+
+    def summary(self) -> str:
+        c = conf()
+        now = datetime.now().astimezone()
+        lines = []
+        chosen = set(c.get("prayer_list") or [])
+        for name, t in self.times_for(now.date(), c):
+            mark = "" if name in chosen else "  (no pause)"
+            lines.append(f"{pt.NAMES[name][0]}: {clock(t)}{mark}")
+        return "\n".join(lines)
+
+
+guard = PrayerGuard()
+
+
+# --------------------------------------------------------------------------- hooks
+
+
+def on_webview_will_set_content(web_content, context) -> None:
+    if not isinstance(context, Reviewer):
+        return
+    web_content.head += f"<style>{CSS}</style>"
+    saved = json.dumps(game_save).replace("</", "<\\/")
+    web_content.body += (
+        HTML
+        + f"<script>window.SteadyPomoGameSave = {saved};"
+        + f"window.SteadyPomoWords = {json.dumps(WORDS)};</script>"
+        + f"<script>{GAMES_JS}</script>"
+        + f"<script>{SOUNDS_JS}</script>"
+        + f"<script>{JS}</script>"
+    )
+
+
+def on_show_question(card) -> None:
+    guard.check()
+    if pomo._pending_natural_break:
+        pomo._consume_pending_natural_break()
+        return
+    if pomo.is_break_covered():
+        pomo.push()
+        return
+    c = conf()
+    if (
+        not c.get("card_mode")
+        and c["auto_start_on_review"]
+        and pomo.mode == FOCUS
+        and not pomo.running
+        and not pomo.user_paused
+    ):
+        pomo.start()
+    else:
+        pomo.push()
+
+
+def on_show_answer(card) -> None:
+    if pomo.mode == FOCUS:
+        pomo.cancel_post_break_telegram()
+
+
+def on_did_answer(reviewer, card, ease) -> None:
+    pomo.cancel_post_break_telegram()
+    pomo._ensure_same_day()
+    # Only answers given while focusing count towards the session.
+    if pomo.mode == FOCUS and getattr(mw, "col", None):
+        if pomo.cards_done == 0 and sum(pomo.session.buttons) == 0:
+            pomo._focus_started_at = time.time()
+        pomo.session.record(mw.col, card.id)
+        c = conf()
+        if c.get("answer_feedback") and 1 <= int(ease) <= 4:
+            target_kind = c.get("answer_feedback_target") or "both"
+            color_key = {1: "again_color", 2: "hard_color", 3: "good_color", 4: "easy_color"}[int(ease)]
+            fb_color = _valid_color(c.get(color_key)) or DEFAULTS[color_key]
+            pomo._eval(
+                f"window.SteadyPomo && SteadyPomo.pulse({json.dumps(fb_color)}, {json.dumps(target_kind)})"
+            )
+        if c.get("card_mode"):
+            pomo.cards_done += 1
+            target = max(1, int(c.get("card_target") or 20))
+            if pomo.cards_done >= target:
+                pomo._pending_natural_break = True
+                pomo.save_state()
+                QTimer.singleShot(0, pomo._consume_pending_natural_break)
+            else:
+                pomo.save_state()
+                pomo.push()
+        else:
+            pomo.save_state()
+            pomo.coach_after_answer()
+
+
+def on_state_did_undo(changes=None) -> None:
+    if mw.state != "review":
+        return
+    if pomo.is_tolerance_active():
+        pomo.revert_break_on_undo()
+        return
+    if pomo.mode != FOCUS:
+        return
+    pomo.session.undo()
+    if conf().get("card_mode"):
+        pomo.cards_done = max(0, pomo.cards_done - 1)
+    pomo.save_state()
+    pomo.push()
+
+
+def _trigger_tolerance_undo() -> None:
+    if mw.state != "review" or not pomo.is_tolerance_active():
+        return
+    if hasattr(mw, "undo"):
+        mw.undo()
+
+
+def on_will_answer(ease_tuple, reviewer, card):
+    if guard.active:
+        tooltip("Reviews are paused for prayer", period=1500)
+        return (False, ease_tuple[1])
+    # With the break cover up the card is hidden, so a stray key mustn't answer it.
+    if pomo.mode != FOCUS and conf()["break_screen"]:
+        tooltip("You're on a break. Skip it to keep reviewing.", period=1800)
+        return (False, ease_tuple[1])
+    return ease_tuple
+
+
+def on_state_change(new_state: str, old_state: str) -> None:
+    _sync_reviewer_lock()
+    if new_state == "review":
+        guard.check()
+    if old_state == "review" and new_state != "review":
+        c = conf()
+        if not c.get("card_mode") and c["pause_when_leaving_review"] and c["allow_pause"]:
+            pomo.pause()
+
+
+def on_theme_change() -> None:
+    pomo.push()
+
+
+def on_js_message(handled, message: str, context):
+    if not isinstance(message, str) or not message.startswith("steadypomo:"):
+        return handled
+    if message.startswith("steadypomo:game:"):
+        save_games(message[len("steadypomo:game:"):])
+        return (True, None)
+    parts = message.split(":")
+    cmd = parts[1] if len(parts) > 1 else ""
+    if cmd == "move" and len(parts) == 6:
+        save_dragged_position(*parts[2:6])
+        return (True, None)
+    actions = {
+        "toggle": pomo.toggle,
+        "reset": pomo.restart_phase,
+        "skip": pomo.skip,
+        "settings": open_settings,
+        "prayed": guard.end_early,
+        "msgnext": pomo.next_message,
+        "breaknow": pomo.break_now,
+        "extend": pomo.extend_focus,
+        "nudgeoff": pomo.nudge_off,
+        "msgprev": pomo.prev_message,
+        "undo": _trigger_tolerance_undo,
+        "dismissbreak": pomo.dismiss_expired_break,
+    }
+    fn = actions.get(cmd)
+    if fn:
+        # Defer so we're not running Qt dialogs inside the JS bridge callback.
+        QTimer.singleShot(0, fn)
+    return (True, None)
+
+
+def on_profile_open() -> None:
+    pomo.load_state()
+    _refresh_menu()
+
+
+def on_profile_close() -> None:
+    pomo.pause()
+    pomo.save_state()
+
+
+# --------------------------------------------------------------------------- menu
+
+_menu_actions: dict = {}
+_menubar_counter_action: QAction | None = None
+_menubar_counter_menu: QMenu | None = None
+
+
+def _update_menubar_counter(c: dict) -> None:
+    global _menubar_counter_action, _menubar_counter_menu
+    show = bool(c.get("card_mode")) and bool(c.get("menubar_counter"))
+    bar = getattr(mw.form, "menubar", None) if mw and getattr(mw, "form", None) else None
+    if bar is None:
+        return
+    if not show:
+        if _menubar_counter_action is not None:
+            _menubar_counter_action.setVisible(False)
+        if _menubar_counter_menu is not None:
+            _menubar_counter_menu.menuAction().setVisible(False)
+        return
+
+    target = max(1, int(c.get("card_target") or 20))
+    text = f"[{pomo.cards_done}/{target}]" if pomo.mode == FOCUS else "[Break]"
+    if _menubar_counter_menu is None:
+        _menubar_counter_menu = QMenu(text, mw)
+        restart_act = QAction("Restart counter (0)", mw)
+        restart_act.triggered.connect(pomo.restart_phase)
+        _menubar_counter_menu.addAction(restart_act)
+        skip_act = QAction("Skip to next phase", mw)
+        skip_act.triggered.connect(pomo.skip)
+        _menubar_counter_menu.addAction(skip_act)
+        _menubar_counter_menu.addSeparator()
+        log_act = QAction("Today's session log…", mw)
+        log_act.triggered.connect(lambda _checked=False: open_settings(tab=LOG_TAB_INDEX))
+        _menubar_counter_menu.addAction(log_act)
+        settings_act = QAction("Settings…", mw)
+        settings_act.triggered.connect(lambda _checked=False: open_settings())
+        _menubar_counter_menu.addAction(settings_act)
+        _menubar_counter_action = bar.addMenu(_menubar_counter_menu)
+    else:
+        _menubar_counter_menu.setTitle(text)
+        _menubar_counter_menu.menuAction().setVisible(True)
+        if _menubar_counter_action is not None:
+            _menubar_counter_action.setText(text)
+            _menubar_counter_action.setVisible(True)
+
+
+def _refresh_menu(preview: dict | None = None) -> None:
+    c = conf()
+    if preview:
+        c.update(preview)
+    _update_menubar_counter(c)
+    act = _menu_actions.get("toggle")
+    if act is None:
+        return
+    prayers = _menu_actions.get("prayers")
+    if prayers is not None:
+        prayers.setVisible("guard" in globals() and guard.enabled(c))
+    if c.get("card_mode") and pomo.mode == FOCUS:
+        target = max(1, int(c.get("card_target") or 20))
+        act.setText(f"Focus ({pomo.cards_done}/{target} cards)")
+        act.setEnabled(False)
+    else:
+        act.setEnabled(True)
+        left = int(pomo.left())
+        label = "Pause" if pomo.running else "Start"
+        act.setText(f"{label}  ({PHASE_NAMES[pomo.mode]} {left // 60}:{left % 60:02d})")
+
+
+def show_prayer_times() -> None:
+    text = guard.summary()
+    showInfo(text or "Set your location in Settings to see prayer times.", title="Today's prayer times")
+
+
+def setup_menu() -> None:
+    menu = QMenu("Steady Pomodoro", mw)
+    mw.form.menuTools.addMenu(menu)
+
+    toggle = QAction("Start", mw)
+    toggle.setShortcut(QKeySequence(conf()["shortcut"]))
+    toggle.triggered.connect(pomo.toggle)
+    menu.addAction(toggle)
+
+    restart = QAction("Restart this phase", mw)
+    restart.triggered.connect(pomo.restart_phase)
+    menu.addAction(restart)
+
+    skip = QAction("Skip to next phase", mw)
+    skip.triggered.connect(pomo.skip)
+    menu.addAction(skip)
+
+    reset = QAction("Reset cycle", mw)
+    reset.triggered.connect(pomo.reset_cycle)
+    menu.addAction(reset)
+
+    menu.addSeparator()
+    prayers = QAction("Today's prayer times", mw)
+    prayers.triggered.connect(show_prayer_times)
+    menu.addAction(prayers)
+
+    session_log = QAction("Today's session log…", mw)
+    session_log.triggered.connect(lambda _checked=False: open_settings(tab=LOG_TAB_INDEX))
+    menu.addAction(session_log)
+
+    settings = QAction("Settings…", mw)
+    settings.triggered.connect(lambda _checked=False: open_settings())
+    menu.addAction(settings)
+
+    menu.aboutToShow.connect(_refresh_menu)
+    _menu_actions.update(toggle=toggle, prayers=prayers)
+    _refresh_menu()
+    # Delay initial menubar counter creation slightly so other addons (like AnkiHub) finish adding their menus first.
+    QTimer.singleShot(1500, _refresh_menu)
+
+
+# --------------------------------------------------------------------------- settings
+
+
+def _spin(lo: int, hi: int, value: int, suffix: str = "") -> QSpinBox:
+    s = QSpinBox()
+    s.setRange(lo, hi)
+    s.setValue(int(value))
+    if suffix:
+        s.setSuffix(suffix)
+    return s
+
+
+def _slider(lo: int, hi: int, value: int, suffix: str):
+    """A slider with a matching number box, returns (row widget, spin box)."""
+    row = QWidget()
+    lay = QHBoxLayout(row)
+    lay.setContentsMargins(0, 0, 0, 0)
+    slider = QSlider(Qt.Orientation.Horizontal)
+    slider.setRange(lo, hi)
+    slider.setValue(int(value))
+    spin = _spin(lo, hi, value, suffix)
+    slider.valueChanged.connect(spin.setValue)
+    spin.valueChanged.connect(slider.setValue)
+    lay.addWidget(slider, 1)
+    lay.addWidget(spin)
+    return row, spin
+
+
+class ColorPicker(QWidget):
+    """A swatch that opens the colour picker, plus a button to go back to the theme colour."""
+
+    def __init__(self, value: str, fallback: str, title: str, on_change) -> None:
+        super().__init__()
+        self.value = _valid_color(value)
+        self.fallback = fallback
+        self.title = title
+        self.on_change = on_change
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.swatch = QPushButton()
+        self.swatch.setFixedSize(56, 22)
+        self.swatch.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.swatch.clicked.connect(self.pick)
+        self.note = QLabel()
+        self.reset = QPushButton("Use default")
+        self.reset.clicked.connect(self.clear)
+        lay.addWidget(self.swatch)
+        lay.addWidget(self.note)
+        lay.addStretch(1)
+        lay.addWidget(self.reset)
+        self._paint()
+
+    def _paint(self) -> None:
+        shown = self.value or self.fallback
+        self.swatch.setStyleSheet(
+            f"QPushButton {{ background: {shown}; border: 1px solid rgba(128,128,128,0.45);"
+            " border-radius: 5px; }"
+        )
+        self.swatch.setToolTip(f"Choose {self.title.lower()}")
+        self.note.setText(self.value.upper() if self.value else "Default")
+        self.reset.setEnabled(bool(self.value))
+
+    def pick(self) -> None:
+        for i, hex_ in enumerate(PALETTE):
+            QColorDialog.setCustomColor(i, QColor(hex_))
+        col = QColorDialog.getColor(QColor(self.value or self.fallback), self, self.title)
+        if col.isValid():
+            self.value = col.name()
+            self._paint()
+            self.on_change()
+
+    def clear(self) -> None:
+        self.value = ""
+        self._paint()
+        self.on_change()
+
+
+class _CompactTextEdit(QPlainTextEdit):
+    """Plain-text editor whose Qt size hints match its configured fixed height."""
+
+    def __init__(self, text: str = "", height: int = 80, parent=None) -> None:
+        super().__init__(text, parent)
+        self._target_height = int(height)
+        self.setMinimumHeight(self._target_height)
+        self.setMaximumHeight(self._target_height)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        return QSize(hint.width(), self._target_height)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(220, self._target_height)
+
+
+def _note_label(text: str = "", top_pad: int = 0) -> QLabel:
+    """Create a word-wrapped helper note label that never clips vertically."""
+    lbl = QLabel(text)
+    lbl.setWordWrap(True)
+    lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+    lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+    lbl.setStyleSheet(
+        f"color: #7a828e; font-size: 12px; padding-top: {int(top_pad)}px; padding-bottom: 4px;"
+    )
+    return lbl
+
+
+def _section_heading(text: str, top_margin: int = 12) -> QLabel:
+    """Create a bold section heading for settings forms."""
+    lbl = QLabel(text)
+    lbl.setStyleSheet(f"font-weight: 600; margin-top: {int(top_margin)}px;")
+    return lbl
+
+
+def _setup_form(
+    parent: QWidget,
+    margins: tuple[int, int, int, int] = (16, 14, 16, 14),
+) -> QFormLayout:
+    """Configure a consistent, non-overlapping QFormLayout."""
+    form = QFormLayout(parent)
+    form.setContentsMargins(*margins)
+    form.setHorizontalSpacing(14)
+    form.setVerticalSpacing(10)
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+    form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+    form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    form.setFormAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+    return form
+
+
+def _scrollable_tab(content: QWidget) -> QScrollArea:
+    """Wrap a tab widget in a borderless vertical QScrollArea."""
+    area = QScrollArea()
+    area.setWidget(content)
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    return area
+
+
+class TelegramBotDialog(QDialog):
+    """Sub-dialog to configure a single Telegram bot and its send timing."""
+
+    def __init__(self, bot: dict | None, index: int, get_context_fn, parent=None) -> None:
+        super().__init__(parent or mw)
+        self.setWindowTitle("Telegram Bot")
+        self.setMinimumSize(520, 560)
+        self.resize(540, 620)
+        self._get_context = get_context_fn
+        data = _normalize_bot(bot, index)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(10)
+        self.bot_enabled = QCheckBox("Enable this bot")
+        self.bot_enabled.setChecked(bool(data.get("enabled", True)))
+        outer.addWidget(self.bot_enabled)
+
+        self.body = QWidget()
+        form = _setup_form(self.body, margins=(4, 6, 4, 6))
+
+        self.bot_name = QLineEdit(data.get("name") or f"Bot {index}")
+        self.bot_name.setPlaceholderText(f"Bot {index}")
+
+        # Bot token with Show/Hide
+        token_row = QWidget()
+        tl = QHBoxLayout(token_row)
+        tl.setContentsMargins(0, 0, 0, 0)
+        self.tg_token = QLineEdit(data.get("bot_token") or "")
+        self.tg_token.setPlaceholderText("123456789:ABCdefGHIjklMNOpqrsTUVwxyz")
+        self.tg_token.setEchoMode(QLineEdit.EchoMode.Password)
+        self.tg_show_btn = QPushButton("Show")
+        self.tg_show_btn.setFixedWidth(64)
+        self.tg_show_btn.clicked.connect(self._toggle_token_visibility)
+        tl.addWidget(self.tg_token, 1)
+        tl.addWidget(self.tg_show_btn)
+
+        # Chat ID with Detect button
+        chat_row = QWidget()
+        cl = QHBoxLayout(chat_row)
+        cl.setContentsMargins(0, 0, 0, 0)
+        self.tg_chat_id = QLineEdit(str(data.get("chat_id") or ""))
+        self.tg_chat_id.setPlaceholderText("e.g. 123456789")
+        self.tg_detect_btn = QPushButton("Detect Chat ID")
+        self.tg_detect_btn.clicked.connect(self._detect_chat_id)
+        cl.addWidget(self.tg_chat_id, 1)
+        cl.addWidget(self.tg_detect_btn)
+
+        # Bidirectional send timing stepper (-300s to +3600s)
+        self.tg_offset = _spin(
+            -300, 3600, int(data.get("send_offset_seconds") or 0), " sec relative to break end"
+        )
+        self.tg_offset.setSingleStep(10)
+        self.tg_offset_note = _note_label()
+
+        # Main break-end message
+        self.tg_message = _CompactTextEdit(
+            data.get("message") or DEFAULTS["telegram_message"], height=72
+        )
+        self.tg_message.setPlaceholderText(DEFAULTS["telegram_message"])
+
+        placeholders_note = _note_label(
+            "Placeholders: {name}, {target} (e.g. 20 cards or 25 min), "
+            "{sessions_done}, {cycle}, {cards_left}."
+        )
+
+        # Optional heads-up before break ends
+        self.tg_heads_up = _spin(0, 300, int(data.get("heads_up_seconds") or 0), " sec before")
+        self.tg_heads_up.setSingleStep(10)
+        self.tg_heads_up.setSpecialValueText("Off")
+        self.tg_heads_up_msg = QLineEdit(
+            data.get("heads_up_message") or DEFAULTS["telegram_heads_up_message"]
+        )
+        self.tg_heads_up_msg.setPlaceholderText(DEFAULTS["telegram_heads_up_message"])
+        self.tg_heads_up_msg.setCursorPosition(0)
+
+        # Optional second reminder (nag) if user hasn't returned
+        self.tg_nag = _spin(0, 60, int(data.get("nag_minutes") or 0), " min after break ends")
+        self.tg_nag.setSpecialValueText("Off")
+        self.tg_nag_msg = QLineEdit(
+            data.get("nag_message") or DEFAULTS["telegram_nag_message"]
+        )
+        self.tg_nag_msg.setPlaceholderText(DEFAULTS["telegram_nag_message"])
+        self.tg_nag_msg.setCursorPosition(0)
+
+        # Test button and status label
+        test_row = QWidget()
+        test_lay = QHBoxLayout(test_row)
+        test_lay.setContentsMargins(0, 4, 0, 0)
+        self.tg_test_btn = QPushButton("Send test message")
+        self.tg_test_btn.clicked.connect(self._send_test)
+        self.tg_status = QLabel("")
+        self.tg_status.setWordWrap(True)
+        test_lay.addWidget(self.tg_test_btn)
+        test_lay.addWidget(self.tg_status, 1)
+
+        form.addRow("Bot name", self.bot_name)
+        form.addRow("Bot token", token_row)
+        form.addRow("Chat ID", chat_row)
+        form.addRow("Send timing", self.tg_offset)
+        form.addRow("", self.tg_offset_note)
+        form.addRow("Break-end message", self.tg_message)
+        form.addRow("", placeholders_note)
+        form.addRow("Heads-up", self.tg_heads_up)
+        form.addRow("Heads-up text", self.tg_heads_up_msg)
+        form.addRow("Second reminder", self.tg_nag)
+        form.addRow("Reminder text", self.tg_nag_msg)
+        form.addRow("", test_row)
+
+        outer.addWidget(_scrollable_tab(self.body), 1)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        outer.addWidget(buttons)
+
+        self.bot_enabled.toggled.connect(self._sync_ui)
+        self.tg_offset.valueChanged.connect(self._sync_ui)
+        self.tg_heads_up.valueChanged.connect(self._sync_ui)
+        self.tg_nag.valueChanged.connect(self._sync_ui)
+        self._sync_ui()
+
+    def _toggle_token_visibility(self) -> None:
+        if self.tg_token.echoMode() == QLineEdit.EchoMode.Password:
+            self.tg_token.setEchoMode(QLineEdit.EchoMode.Normal)
+            self.tg_show_btn.setText("Hide")
+        else:
+            self.tg_token.setEchoMode(QLineEdit.EchoMode.Password)
+            self.tg_show_btn.setText("Show")
+
+    def _sync_ui(self, *_args) -> None:
+        on = self.bot_enabled.isChecked()
+        self.body.setEnabled(on)
+        self.tg_heads_up_msg.setEnabled(on and self.tg_heads_up.value() > 0)
+        self.tg_nag_msg.setEnabled(on and self.tg_nag.value() > 0)
+        v = self.tg_offset.value()
+        if v == 0:
+            self.tg_offset_note.setText("Sent right when the break ends (0 sec).")
+        elif v < 0:
+            self.tg_offset_note.setText(f"Sent {abs(v)} sec before the break ends.")
+        else:
+            self.tg_offset_note.setText(
+                f"Sent +{v} sec after the break ends (only if you haven\u2019t resumed reviewing yet)."
+            )
+
+    def _detect_chat_id(self) -> None:
+        token = self.tg_token.text().strip()
+        if not token:
+            self.tg_status.setText("Enter your Bot token first.")
+            return
+        self.tg_detect_btn.setEnabled(False)
+        self.tg_status.setText("Checking recent messages…")
+
+        def done(ok: bool, cid: str, info: str) -> None:
+            if not self.isVisible():
+                return
+            self.tg_detect_btn.setEnabled(True)
+            if ok and cid:
+                self.tg_chat_id.setText(cid)
+            self.tg_status.setText(info)
+
+        tg.detect_chat_id_async(token, done)
+
+    def _send_test(self) -> None:
+        token = self.tg_token.text().strip()
+        chat_id = self.tg_chat_id.text().strip()
+        tmpl = self.tg_message.toPlainText().strip() or DEFAULTS["telegram_message"]
+        if not token:
+            self.tg_status.setText("Enter your Bot token first.")
+            return
+        if not chat_id:
+            self.tg_status.setText("Enter or detect your Chat ID first.")
+            return
+        self.tg_test_btn.setEnabled(False)
+        self.tg_status.setText("Sending…")
+        ctx = self._get_context({"seconds_left": self.tg_heads_up.value() or 30, "nag_minutes": self.tg_nag.value()})
+        text = tg.format_message(tmpl, ctx)
+
+        def done(ok: bool, msg: str) -> None:
+            if not self.isVisible():
+                return
+            self.tg_test_btn.setEnabled(True)
+            self.tg_status.setText("Test message sent!" if ok else f"Error: {msg}")
+
+        tg.send_message_async(token, chat_id, text, done)
+
+    def bot_data(self, default_index: int = 1) -> dict:
+        return _normalize_bot(
+            {
+                "name": self.bot_name.text().strip() or f"Bot {default_index}",
+                "enabled": self.bot_enabled.isChecked(),
+                "bot_token": self.tg_token.text().strip(),
+                "chat_id": self.tg_chat_id.text().strip(),
+                "send_offset_seconds": self.tg_offset.value(),
+                "message": self.tg_message.toPlainText().strip() or DEFAULTS["telegram_message"],
+                "heads_up_seconds": self.tg_heads_up.value(),
+                "heads_up_message": self.tg_heads_up_msg.text().strip()
+                or DEFAULTS["telegram_heads_up_message"],
+                "nag_minutes": self.tg_nag.value(),
+                "nag_message": self.tg_nag_msg.text().strip() or DEFAULTS["telegram_nag_message"],
+            },
+            default_index,
+        )
+
+
+LOG_TAB_INDEX = 7
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, parent=None, initial_tab: int | None = None) -> None:
+        super().__init__(parent or mw)
+        self.setWindowTitle("Steady Pomodoro")
+        self.setMinimumSize(600, 660)
+        self.resize(620, 780)
+        c = conf()
+        self._saved_custom_position = c.get("custom_position")
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(_scrollable_tab(self._cards_tab(c)), "Cards")
+        self.tabs.addTab(_scrollable_tab(self._timer_tab(c)), "Timer")
+        self.tabs.addTab(_scrollable_tab(self._look_tab(c)), "Look")
+        self.tabs.addTab(_scrollable_tab(self._breaks_tab(c)), "Breaks")
+        self.tabs.addTab(_scrollable_tab(self._sound_tab(c)), "Sound")
+        self.tabs.addTab(_scrollable_tab(self._prayer_tab(c)), "Prayer times")
+        self.tabs.addTab(_scrollable_tab(self._telegram_tab(c)), "Telegram")
+        self.tabs.addTab(_scrollable_tab(self._log_tab(c)), "Log")
+
+        if initial_tab is not None and 0 <= int(initial_tab) < self.tabs.count():
+            self.tabs.setCurrentIndex(int(initial_tab))
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.save)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+        layout.addWidget(self.tabs, 1)
+        layout.addWidget(buttons)
+
+        # Live preview on the review screen while the window is open.
+        for spin in (self.size, self.opacity, self.card_target):
+            spin.valueChanged.connect(self.preview)
+        self.position.currentIndexChanged.connect(self.preview)
+        self.thread_position.currentIndexChanged.connect(self.preview)
+        for box in (self.show_time, self.show_thread, self.break_screen, self.draggable, self.games_on,
+                    self.stats_on, self.card_mode, self.menubar_counter):
+            box.toggled.connect(self.preview)
+        self.name.textChanged.connect(self.preview)
+        self.sound.currentIndexChanged.connect(self._sound_changed)
+        self.sound_volume.valueChanged.connect(self.preview)
+        self.sound_during.currentIndexChanged.connect(self.preview)
+        self.break_screen.toggled.connect(self._sync_games)
+
+        self.card_mode.toggled.connect(self._refresh_log_tab)
+        self.card_target.valueChanged.connect(self._refresh_log_tab)
+        self.focus.valueChanged.connect(self._refresh_log_tab)
+        self.cycle.valueChanged.connect(self._refresh_log_tab)
+
+        self._sync_card_mode()
+        self._sync_prayer_widgets()
+        self._sync_telegram_widgets()
+        self._refresh_log_tab()
+
+    # ------------------------------------------------------------------ tabs
+    def _cards_tab(self, c: dict) -> QWidget:
+        w = QWidget()
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(8)
+
+        self.card_mode = QCheckBox("Use card target instead of timer for focus sessions")
+        self.card_mode.setChecked(bool(c.get("card_mode")))
+        intro = _note_label(
+            "When enabled, focus sessions end after you review a chosen number of cards "
+            "instead of a countdown timer. Short and long breaks remain timed."
+        )
+        outer.addWidget(self.card_mode)
+        outer.addWidget(intro)
+
+        self.cards_body = QWidget()
+        form = _setup_form(self.cards_body, margins=(0, 6, 0, 0))
+
+        self.card_target = _spin(1, 1000, int(c.get("card_target") or 20), " cards")
+        self.menubar_counter = QCheckBox("Show card counter in the menu bar (e.g. [2/20])")
+        self.menubar_counter.setChecked(bool(c.get("menubar_counter")))
+
+        form.addRow("Cards per session", self.card_target)
+        form.addRow(self.menubar_counter)
+
+        note = _note_label(
+            "Every answered card (Again, Hard, Good or Easy) advances the global counter by 1 "
+            "across all decks, and Undo reduces it by 1. Your progress and completed session count "
+            "are saved across Anki restarts.\n\nIn the floating bar, the timer is replaced by X/Y "
+            "(with Restart and Skip controls). In the top menu bar, it appears as [X/Y] "
+            "during focus and [Break] during breaks."
+        )
+        form.addRow(note)
+
+        outer.addWidget(self.cards_body)
+        outer.addStretch(1)
+
+        self.card_mode.toggled.connect(self._sync_card_mode)
+        return w
+
+    def _timer_tab(self, c: dict) -> QWidget:
+        self.focus = _spin(1, 240, c["focus_minutes"], " min")
+        self.short = _spin(1, 60, c["short_break_minutes"], " min")
+        self.long = _spin(1, 120, c["long_break_minutes"], " min")
+        self.cycle = _spin(1, 12, c["sessions_before_long_break"], " sessions")
+        self.shortcut = QKeySequenceEdit(QKeySequence(c["shortcut"]))
+
+        self.auto_review = QCheckBox("Start focusing when I start reviewing")
+        self.auto_review.setChecked(bool(c["auto_start_on_review"]))
+        self.auto_breaks = QCheckBox("Start breaks automatically")
+        self.auto_breaks.setChecked(bool(c["auto_start_breaks"]))
+        self.auto_focus = QCheckBox("Start the next focus session automatically")
+        self.auto_focus.setChecked(bool(c["auto_start_focus"]))
+        self.pause_leave = QCheckBox("Pause when I leave the review screen")
+        self.pause_leave.setChecked(bool(c["pause_when_leaving_review"]))
+
+        self.allow_pause = QCheckBox("Allow pausing during focus sessions")
+        self.allow_pause.setChecked(bool(c["allow_pause"]))
+        self.penalty = QCheckBox("Add time each time I pause a focus session")
+        self.penalty.setChecked(bool(c["pause_penalty"]))
+        self.penalty_minutes = _spin(1, 15, c["pause_penalty_minutes"], " min per pause")
+        self.discipline_note = _note_label()
+        self.allow_pause.toggled.connect(self._sync_discipline)
+        self.penalty.toggled.connect(self._sync_discipline)
+        self.chime = QCheckBox("Soft chime when a session or break ends")
+        self.chime.setChecked(bool(c["chime"]))
+        self.coach_on = QCheckBox("Focus coach: notice when my focus slips or I\u2019m in the zone")
+        self.coach_on.setChecked(bool(c["focus_coach"]))
+
+        w = QWidget()
+        self.timer_form = _setup_form(w)
+        self.timer_form.addRow("Focus", self.focus)
+        self.timer_form.addRow("Short break", self.short)
+        self.timer_form.addRow("Long break", self.long)
+        self.timer_form.addRow("Long break after", self.cycle)
+        self.timer_form.addRow("Start/pause shortcut", self.shortcut)
+        for box in (self.auto_review, self.auto_breaks, self.auto_focus, self.pause_leave, self.chime,
+                    self.coach_on):
+            self.timer_form.addRow(box)
+
+        self.pausing_heading = _section_heading("Pausing")
+        self.timer_form.addRow(self.pausing_heading)
+        self.timer_form.addRow(self.allow_pause)
+        self.timer_form.addRow(self.penalty)
+        self.timer_form.addRow("Penalty", self.penalty_minutes)
+        self.timer_form.addRow(self.discipline_note)
+        self._sync_discipline()
+        return w
+
+    def _sync_card_mode(self, *_args) -> None:
+        is_cards = self.card_mode.isChecked()
+        self.cards_body.setEnabled(is_cards)
+        # Disable time-based focus settings when card mode is active
+        self.focus.setEnabled(not is_cards)
+        focus_lbl = self.timer_form.labelForField(self.focus)
+        if focus_lbl is not None:
+            focus_lbl.setEnabled(not is_cards)
+        self.auto_review.setEnabled(not is_cards)
+        self.auto_focus.setEnabled(not is_cards)
+        self.coach_on.setEnabled(not is_cards)
+        self.pausing_heading.setEnabled(not is_cards)
+        self.allow_pause.setEnabled(not is_cards)
+        self._sync_discipline()
+
+    def _sync_discipline(self, *_args) -> None:
+        is_cards = hasattr(self, "card_mode") and self.card_mode.isChecked()
+        allowed = self.allow_pause.isChecked()
+        self.penalty.setEnabled((not is_cards) and allowed)
+        self.penalty_minutes.setEnabled((not is_cards) and allowed and self.penalty.isChecked())
+        pen_lbl = self.timer_form.labelForField(self.penalty_minutes) if hasattr(self, "timer_form") else None
+        if pen_lbl is not None:
+            pen_lbl.setEnabled((not is_cards) and allowed and self.penalty.isChecked())
+        self.pause_leave.setEnabled((not is_cards) and allowed)
+        if is_cards:
+            text = "Focus timer and pausing options are disabled while Card mode is active."
+        elif not allowed:
+            text = ("While a focus session runs, pause, skip and restart are locked. "
+                    "Breaks and prayer pauses work as normal.")
+        elif self.penalty.isChecked():
+            text = ("Each pause adds time to the session you're in. "
+                    "Prayer pauses and automatic pauses never count.")
+        else:
+            text = ""
+        self.discipline_note.setText(text)
+        self.discipline_note.setVisible(bool(text))
+
+    def _look_tab(self, c: dict) -> QWidget:
+        self.position = QComboBox()
+        for label, value in POSITIONS:
+            self.position.addItem(label, value)
+        self.position.setCurrentIndex(max(0, self.position.findData(c["position"])))
+        self.draggable = QCheckBox("Let me drag the timer anywhere")
+        self.draggable.setChecked(bool(c["draggable"]))
+
+        self.thread_position = QComboBox()
+        for label, value in THREAD_POSITIONS:
+            self.thread_position.addItem(label, value)
+        self.thread_position.setCurrentIndex(
+            max(0, self.thread_position.findData(c.get("thread_position") or "bottom"))
+        )
+
+        size_row, self.size = _slider(50, 250, c["size"], " %")
+        opacity_row, self.opacity = _slider(5, 100, c["idle_opacity"], " %")
+
+        dark = night_mode()
+        self.focus_color = ColorPicker(
+            c["focus_color"], "#93a2b8" if dark else "#6d7c91", "Focus colour", self.preview
+        )
+        self.break_color = ColorPicker(
+            c["break_color"], "#98b59f" if dark else "#7d9a84", "Break colour", self.preview
+        )
+        self.overtime_color = ColorPicker(
+            c.get("overtime_color"),
+            DEFAULTS["overtime_color"],
+            "Overtime colour",
+            self.preview,
+        )
+
+        self.show_time = QCheckBox("Show the countdown (off = dot and progress line only)")
+        self.show_time.setChecked(bool(c["show_time"]))
+        self.show_thread = QCheckBox("Show the progress line along the edge")
+        self.show_thread.setChecked(bool(c["show_thread"]))
+        self.break_screen = QCheckBox("Cover the card during breaks")
+        self.break_screen.setChecked(bool(c["break_screen"]))
+
+        w = QWidget()
+        form = _setup_form(w)
+        form.addRow("Position", self.position)
+        form.addRow("", self.draggable)
+        form.addRow("Progress line position", self.thread_position)
+        form.addRow("Size", size_row)
+        form.addRow("Resting visibility", opacity_row)
+        form.addRow("Focus colour", self.focus_color)
+        form.addRow("Break colour", self.break_color)
+        form.addRow("Overtime colour", self.overtime_color)
+        for box in (self.show_time, self.show_thread, self.break_screen):
+            form.addRow(box)
+
+        fb_heading = _section_heading("Answer feedback")
+        form.addRow(fb_heading)
+        self.answer_feedback = QCheckBox("Bounce and glow with answer colour when I answer a card")
+        self.answer_feedback.setChecked(bool(c.get("answer_feedback", True)))
+        form.addRow(self.answer_feedback)
+
+        self.fb_body = QWidget()
+        fb_form = _setup_form(self.fb_body, margins=(0, 4, 0, 0))
+        self.answer_feedback_target = QComboBox()
+        self.answer_feedback_target.addItem("Progress line and floating bar", "both")
+        self.answer_feedback_target.addItem("Progress line only", "thread")
+        self.answer_feedback_target.addItem("Floating bar only", "pill")
+        self.answer_feedback_target.setCurrentIndex(
+            max(0, self.answer_feedback_target.findData(c.get("answer_feedback_target") or "both"))
+        )
+        glow_row, self.glow_size = _slider(25, 200, int(c.get("glow_size", 100)), " %")
+        self.again_color = ColorPicker(
+            c.get("again_color"),
+            DEFAULTS["again_color"],
+            "Again colour",
+            lambda: self._preview_pulse(self.again_color.value or DEFAULTS["again_color"]),
+        )
+        self.hard_color = ColorPicker(
+            c.get("hard_color"),
+            DEFAULTS["hard_color"],
+            "Hard colour",
+            lambda: self._preview_pulse(self.hard_color.value or DEFAULTS["hard_color"]),
+        )
+        self.good_color = ColorPicker(
+            c.get("good_color"),
+            DEFAULTS["good_color"],
+            "Good colour",
+            lambda: self._preview_pulse(self.good_color.value or DEFAULTS["good_color"]),
+        )
+        self.easy_color = ColorPicker(
+            c.get("easy_color"),
+            DEFAULTS["easy_color"],
+            "Easy colour",
+            lambda: self._preview_pulse(self.easy_color.value or DEFAULTS["easy_color"]),
+        )
+        fb_form.addRow("Animate", self.answer_feedback_target)
+        fb_form.addRow("Glow height", glow_row)
+        fb_form.addRow("Again colour", self.again_color)
+        fb_form.addRow("Hard colour", self.hard_color)
+        fb_form.addRow("Good colour", self.good_color)
+        fb_form.addRow("Easy colour", self.easy_color)
+        form.addRow(self.fb_body)
+
+        self.answer_feedback.toggled.connect(self._sync_feedback)
+        self.answer_feedback_target.currentIndexChanged.connect(
+            lambda: self._preview_pulse(self.good_color.value or DEFAULTS["good_color"])
+        )
+        self.glow_size.valueChanged.connect(
+            lambda: self._preview_pulse(self.good_color.value or DEFAULTS["good_color"])
+        )
+        self._sync_feedback()
+        return w
+
+    def _sync_feedback(self, *_args) -> None:
+        self.fb_body.setEnabled(self.answer_feedback.isChecked())
+
+    def _preview_pulse(self, color: str) -> None:
+        self.preview()
+        if self.answer_feedback.isChecked():
+            target = self.answer_feedback_target.currentData() or "both"
+            pomo._eval(
+                f"window.SteadyPomo && SteadyPomo.pulse({json.dumps(color)}, {json.dumps(target)})"
+            )
+
+    def _breaks_tab(self, c: dict) -> QWidget:
+        w = QWidget()
+        form = _setup_form(w)
+
+        self.name = QLineEdit(c.get("your_name") or "")
+        self.name.setPlaceholderText("What should the break screen call you?")
+        form.addRow("Your name", self.name)
+
+        self.break_end_action = QComboBox()
+        for label, value in BREAK_END_ACTIONS:
+            self.break_end_action.addItem(label, value)
+        self.break_end_action.setCurrentIndex(
+            max(0, self.break_end_action.findData(c.get("break_end_action") or "return"))
+        )
+        form.addRow("When break ends", self.break_end_action)
+
+        self.break_tolerance = _spin(
+            0, 30, int(c.get("break_tolerance_seconds", 5)), " sec"
+        )
+        self.break_tolerance.setSpecialValueText("Off")
+        form.addRow("Undo tolerance window", self.break_tolerance)
+
+        self.auto_sync_on_break = QCheckBox("Sync automatically when break starts")
+        self.auto_sync_on_break.setChecked(bool(c.get("auto_sync_on_break")))
+        form.addRow(self.auto_sync_on_break)
+
+        self.triple_space_skip = QCheckBox("Press Space 3\u00d7 quickly during a break to skip it")
+        self.triple_space_skip.setChecked(bool(c.get("triple_space_skip", True)))
+        form.addRow(self.triple_space_skip)
+
+        tol_note = _note_label(
+            "When a break starts, the colon blinks during the Undo tolerance window so you can "
+            "still undo your last card while all other review actions are locked. Once those "
+            "seconds pass, Undo locks too, the break timer starts, and Anki syncs if enabled.\n\n"
+            "If quick Space skip is on, tapping Space 3 times quickly during the tolerance window "
+            "syncs (if enabled) and skips straight to focus; once the break timer starts, it just skips."
+        )
+        form.addRow(tol_note)
+
+        heading = _section_heading("Break messages")
+        form.addRow(heading)
+        self.message_mode = QComboBox()
+        for key, label in messages.MODES:
+            self.message_mode.addItem(label, key)
+        self.message_mode.setCurrentIndex(max(0, self.message_mode.findData(c.get("message_mode") or "mix")))
+        form.addRow("Message style", self.message_mode)
+        chosen = set(c.get("message_types") or [])
+        self.message_boxes = {}
+        for key, label in messages.KINDS:
+            box = QCheckBox(label.replace("&", "&&"))  # a lone & is a Qt shortcut marker
+            box.setChecked(key in chosen)
+            self.message_boxes[key] = box
+            form.addRow(box)
+        self.message_mode.currentIndexChanged.connect(self._sync_messages)
+        self.custom_messages = _CompactTextEdit(
+            "\n".join(c.get("custom_messages") or []), height=80
+        )
+        self.custom_messages.setPlaceholderText(
+            "Your own messages, one per line. {name} is replaced with your name."
+        )
+        form.addRow("Your own", self.custom_messages)
+        self.messages_note = _note_label()
+        form.addRow(self.messages_note)
+        self._sync_messages()
+
+        heading = _section_heading("Break game")
+        form.addRow(heading)
+        self.games_on = QCheckBox("Show a game on the break screen")
+        self.games_on.setChecked(bool(c["break_games"]))
+        form.addRow(self.games_on)
+        self.games_note = _note_label()
+        form.addRow(self.games_note)
+
+        heading = _section_heading("Session stats")
+        form.addRow(heading)
+        self.stats_on = QCheckBox("Show stats from the focus session I just finished")
+        self.stats_on.setChecked(bool(c["break_stats"]))
+        form.addRow(self.stats_on)
+        stats_note = _note_label(
+            "Cards answered, retention (reviews you didn\u2019t press Again on), time per card, "
+            "new cards, the Again/Hard/Good/Easy split and today\u2019s totals."
+        )
+        form.addRow(stats_note)
+        self._sync_games()
+        return w
+
+    def _sync_messages(self, *_args) -> None:
+        mode = self.message_mode.currentData()
+        for box in self.message_boxes.values():
+            box.setEnabled(mode == "mix")
+        self.custom_messages.setEnabled(mode in ("mix", "custom"))
+        if mode == "mix":
+            text = "A new message every break, rotating between the kinds you tick (plus your own)."
+        elif mode == "off":
+            text = "The break screen just shows a short reminder to rest."
+        else:
+            text = "A new message every break, only from this kind."
+        self.messages_note.setText(text)
+
+    def _sync_games(self, *_args) -> None:
+        cover = self.break_screen.isChecked()
+        self.games_on.setEnabled(cover)
+        if cover:
+            text = ("Minesweeper, Snake or the Daily word. Pick one on the break screen; "
+                    "an unfinished game is saved and carries on at your next break.")
+        else:
+            text = "Needs \u201cCover the card during breaks\u201d (Look tab) to be on."
+        self.games_note.setText(text)
+
+    def _sound_tab(self, c: dict) -> QWidget:
+        w = QWidget()
+        form = _setup_form(w)
+        self.sound = QComboBox()
+        for label, value in SOUNDS:
+            self.sound.addItem(label, value)
+        self.sound.setCurrentIndex(max(0, self.sound.findData(c.get("sound") or "off")))
+        self.sound_volume_row, self.sound_volume = _slider(0, 100, c.get("sound_volume", 40), " %")
+        self.sound_during = QComboBox()
+        self.sound_during.addItem("Breaks only", "breaks")
+        self.sound_during.addItem("Focus sessions and breaks", "both")
+        self.sound_during.setCurrentIndex(max(0, self.sound_during.findData(c.get("sound_during") or "breaks")))
+        form.addRow("Background sound", self.sound)
+        form.addRow("Volume", self.sound_volume_row)
+        form.addRow("Play during", self.sound_during)
+        note = _note_label(
+            "Every sound is made on your computer as it plays, so it works offline and "
+            "nothing is downloaded. It fades in and out with the timer, stays quiet while "
+            "the timer is paused or during a prayer pause, and can be muted from the break "
+            "screen.\n\nIf your cards have audio, \u201cBreaks only\u201d keeps it clear.\n\n"
+            "While this window is open over the review screen, you\u2019ll hear the sound you pick."
+        )
+        form.addRow(note)
+        self._sync_sound()
+        return w
+
+    def _sync_sound(self, *_args) -> None:
+        on = self.sound.currentData() != "off"
+        self.sound_volume_row.setEnabled(on)
+        self.sound_during.setEnabled(on)
+
+    def _sound_changed(self, *_args) -> None:
+        self._sync_sound()
+        self.preview()
+
+    def _prayer_tab(self, c: dict) -> QWidget:
+        w = QWidget()
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(8)
+
+        self.prayer_on = QCheckBox("Pause my reviews at prayer times")
+        self.prayer_on.setChecked(bool(c["prayer_breaks"]))
+        intro = _note_label(
+            "Off unless you turn it on. Times are calculated on this computer "
+            "from your location, so nothing is sent anywhere."
+        )
+        outer.addWidget(self.prayer_on)
+        outer.addWidget(intro)
+
+        self.prayer_body = QWidget()
+        form = _setup_form(self.prayer_body, margins=(0, 6, 0, 0))
+
+        # location
+        self.city = QComboBox()
+        self.city.addItem("Choose a city…", "")
+        for name, lat, lng in pt.CITIES:
+            self.city.addItem(name, name)
+        self.city.addItem("Custom location", "custom")
+        self.lat = QDoubleSpinBox()
+        self.lat.setRange(-90, 90)
+        self.lat.setDecimals(4)
+        self.lng = QDoubleSpinBox()
+        self.lng.setRange(-180, 180)
+        self.lng.setDecimals(4)
+        if c.get("prayer_latitude") is not None and c.get("prayer_longitude") is not None:
+            try:
+                self.lat.setValue(float(c["prayer_latitude"]))
+                self.lng.setValue(float(c["prayer_longitude"]))
+            except (TypeError, ValueError):
+                pass
+        saved_city = c.get("prayer_city") or ""
+        idx = self.city.findData(saved_city)
+        if idx < 0 and PrayerGuard.location(c) is not None:
+            idx = self.city.findData("custom")
+        self.city.setCurrentIndex(max(0, idx))
+        coords = QWidget()
+        cl = QHBoxLayout(coords)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.addWidget(QLabel("Lat"))
+        cl.addWidget(self.lat, 1)
+        cl.addWidget(QLabel("Long"))
+        cl.addWidget(self.lng, 1)
+
+        # method
+        self.method = QComboBox()
+        for key, m in pt.METHODS.items():
+            self.method.addItem(m["name"], key)
+        self.method.setCurrentIndex(max(0, self.method.findData(c["prayer_method"])))
+        self.asr = QComboBox()
+        for key, (label, _f) in pt.ASR_METHODS.items():
+            self.asr.addItem(label, key)
+        self.asr.setCurrentIndex(max(0, self.asr.findData(c["prayer_asr"])))
+        self.high_lat = QComboBox()
+        for key, label in pt.HIGH_LAT_RULES.items():
+            self.high_lat.addItem(label, key)
+        self.high_lat.setCurrentIndex(max(0, self.high_lat.findData(c["prayer_high_latitude"])))
+
+        # timing
+        self.prayer_length = _spin(1, 90, c["prayer_break_minutes"], " min")
+        self.prayer_delay = _spin(0, 60, c["prayer_delay_minutes"], " min after the adhan")
+        self.heads_up = _spin(0, 30, c["prayer_heads_up_minutes"], " min before")
+        self.heads_up.setSpecialValueText("Off")
+        self.allow_end = QCheckBox("Show an \u201cI\u2019ve prayed\u201d button to end the pause early")
+        self.allow_end.setChecked(bool(c["prayer_allow_end_early"]))
+
+        form.addRow("Location", self.city)
+        form.addRow("", coords)
+        form.addRow("Calculation method", self.method)
+        form.addRow("Asr", self.asr)
+        form.addRow("Far north or south", self.high_lat)
+        form.addRow("Pause for", self.prayer_length)
+        form.addRow("Start the pause", self.prayer_delay)
+        form.addRow("Heads-up", self.heads_up)
+        form.addRow(self.allow_end)
+
+        # per-prayer table: pause on/off, today's time, fine-tune
+        table = QWidget()
+        grid = QGridLayout(table)
+        grid.setContentsMargins(0, 8, 0, 0)
+        grid.setHorizontalSpacing(14)
+        for col, text in enumerate(["Pause for", "Today", "Fine-tune"]):
+            head = QLabel(text)
+            head.setEnabled(False)
+            grid.addWidget(head, 0, col)
+        chosen = set(c.get("prayer_list") or [])
+        tweaks = c.get("prayer_adjust") or {}
+        self.prayer_checks, self.prayer_times, self.prayer_tweaks = {}, {}, {}
+        for row, name in enumerate(pt.PRAYERS, start=1):
+            box = QCheckBox(pt.NAMES[name][0])
+            box.setChecked(name in chosen)
+            when = QLabel("–")
+            tweak = _spin(-30, 30, int(tweaks.get(name, 0) or 0), " min")
+            grid.addWidget(box, row, 0)
+            grid.addWidget(when, row, 1)
+            grid.addWidget(tweak, row, 2)
+            self.prayer_checks[name], self.prayer_times[name], self.prayer_tweaks[name] = box, when, tweak
+            tweak.valueChanged.connect(self._refresh_times)
+        self.location_hint = _note_label(
+            "Choose a city or enter your coordinates to see today\u2019s times."
+        )
+        grid.addWidget(self.location_hint, len(pt.PRAYERS) + 1, 0, 1, 3)
+        form.addRow(table)
+
+        outer.addWidget(self.prayer_body)
+        outer.addStretch(1)
+
+        self.prayer_on.toggled.connect(self._sync_prayer_widgets)
+        self.city.currentIndexChanged.connect(self._city_changed)
+        for widget in (self.method, self.asr, self.high_lat):
+            widget.currentIndexChanged.connect(self._refresh_times)
+        for spin in (self.lat, self.lng):
+            spin.valueChanged.connect(self._refresh_times)
+        return w
+
+    # ------------------------------------------------------------------ prayer helpers
+    def _city_changed(self, *_args) -> None:
+        name = self.city.currentData()
+        for city, lat, lng in pt.CITIES:
+            if city == name:
+                self.lat.setValue(lat)
+                self.lng.setValue(lng)
+        self._sync_prayer_widgets()
+
+    def _sync_prayer_widgets(self, *_args) -> None:
+        self.prayer_body.setEnabled(self.prayer_on.isChecked())
+        custom = self.city.currentData() == "custom"
+        self.lat.setEnabled(custom)
+        self.lng.setEnabled(custom)
+        self._refresh_times()
+
+    def _location(self):
+        if not self.city.currentData():
+            return None, None
+        return round(self.lat.value(), 4), round(self.lng.value(), 4)
+
+    def _refresh_times(self, *_args) -> None:
+        values = self.values()
+        times = dict(guard.times_for(datetime.now().astimezone().date(), values))
+        has_place = bool(times)
+        self.location_hint.setVisible(not has_place)
+        for name, label in self.prayer_times.items():
+            label.setText(clock(times[name]) if name in times else "–")
+
+    # ------------------------------------------------------------------ telegram tab
+    def _telegram_tab(self, c: dict) -> QWidget:
+        w = QWidget()
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(8)
+
+        self.tg_on = QCheckBox("Notify me on Telegram when a break ends")
+        self.tg_on.setChecked(bool(c.get("telegram_enabled")))
+        intro = _note_label(
+            "Sends a message through your own Telegram bot(s) when a break finishes naturally "
+            "(not when you click Skip break), so you can step away from your desk."
+        )
+        outer.addWidget(self.tg_on)
+        outer.addWidget(intro)
+
+        self.tg_body = QWidget()
+        body_lay = QVBoxLayout(self.tg_body)
+        body_lay.setContentsMargins(0, 6, 0, 0)
+        body_lay.setSpacing(8)
+
+        self.tg_bots: list[dict] = _get_telegram_bots(c)
+
+        self.tg_list = QListWidget()
+        self.tg_list.setMinimumHeight(160)
+        self.tg_list.itemDoubleClicked.connect(lambda _item: self._edit_tg_bot())
+        self.tg_list.currentRowChanged.connect(self._sync_telegram_widgets)
+        body_lay.addWidget(self.tg_list)
+
+        btn_row = QWidget()
+        btn_lay = QHBoxLayout(btn_row)
+        btn_lay.setContentsMargins(0, 0, 0, 0)
+        self.tg_add_btn = QPushButton("Add bot…")
+        self.tg_add_btn.clicked.connect(self._add_tg_bot)
+        self.tg_edit_btn = QPushButton("Edit…")
+        self.tg_edit_btn.clicked.connect(self._edit_tg_bot)
+        self.tg_remove_btn = QPushButton("Remove")
+        self.tg_remove_btn.clicked.connect(self._remove_tg_bot)
+        btn_lay.addWidget(self.tg_add_btn)
+        btn_lay.addWidget(self.tg_edit_btn)
+        btn_lay.addWidget(self.tg_remove_btn)
+        btn_lay.addStretch(1)
+        body_lay.addWidget(btn_row)
+
+        hint = _note_label(
+            "Double-click a bot (or select it and click Edit…) to configure its token, Chat ID, "
+            "message, heads-up, second reminder, and send timing relative to the end of the break."
+        )
+        body_lay.addWidget(hint)
+
+        outer.addWidget(self.tg_body)
+        outer.addStretch(1)
+
+        self.tg_on.toggled.connect(self._sync_telegram_widgets)
+        self._refresh_tg_list()
+        return w
+
+    @staticmethod
+    def _format_bot_row(bot: dict, idx: int) -> str:
+        name = bot.get("name") or f"Bot {idx}"
+        status = "✓" if bot.get("enabled", True) else "✗"
+        offset = int(bot.get("send_offset_seconds") or 0)
+        if offset == 0:
+            timing = "At break end (0s)"
+        elif offset < 0:
+            timing = f"{offset}s before break end"
+        else:
+            timing = f"+{offset}s after break end"
+        chat = str(bot.get("chat_id") or "").strip()
+        chat_part = f"Chat {chat}" if chat else "No Chat ID"
+        extras = []
+        if int(bot.get("heads_up_seconds") or 0) > 0:
+            extras.append(f"heads-up {int(bot['heads_up_seconds'])}s")
+        if int(bot.get("nag_minutes") or 0) > 0:
+            extras.append(f"reminder {int(bot['nag_minutes'])}m")
+        extra_str = f" · {', '.join(extras)}" if extras else ""
+        return f"{status}  {name}  —  {timing} · {chat_part}{extra_str}"
+
+    def _refresh_tg_list(self, select_row: int | None = None) -> None:
+        cur = select_row if select_row is not None else self.tg_list.currentRow()
+        self.tg_list.clear()
+        for i, bot in enumerate(self.tg_bots):
+            item = QListWidgetItem(self._format_bot_row(bot, i + 1))
+            self.tg_list.addItem(item)
+        if self.tg_bots:
+            row = max(0, min(len(self.tg_bots) - 1, cur if cur >= 0 else 0))
+            self.tg_list.setCurrentRow(row)
+        self._sync_telegram_widgets()
+
+    def _sync_telegram_widgets(self, *_args) -> None:
+        on = self.tg_on.isChecked()
+        self.tg_body.setEnabled(on)
+        has_sel = 0 <= self.tg_list.currentRow() < len(self.tg_bots)
+        self.tg_edit_btn.setEnabled(on and has_sel)
+        self.tg_remove_btn.setEnabled(on and has_sel)
+
+    def _add_tg_bot(self) -> None:
+        next_idx = len(self.tg_bots) + 1
+        default_bot = _normalize_bot({"name": f"Bot {next_idx}", "enabled": True}, next_idx)
+        dlg = TelegramBotDialog(
+            default_bot,
+            next_idx,
+            lambda extra: pomo._telegram_context(self.values(), extra),
+            parent=self,
+        )
+        if dlg.exec():
+            self.tg_bots.append(dlg.bot_data(next_idx))
+            self._refresh_tg_list(len(self.tg_bots) - 1)
+
+    def _edit_tg_bot(self) -> None:
+        row = self.tg_list.currentRow()
+        if not (0 <= row < len(self.tg_bots)):
+            return
+        dlg = TelegramBotDialog(
+            self.tg_bots[row],
+            row + 1,
+            lambda extra: pomo._telegram_context(self.values(), extra),
+            parent=self,
+        )
+        if dlg.exec():
+            self.tg_bots[row] = dlg.bot_data(row + 1)
+            self._refresh_tg_list(row)
+
+    def _remove_tg_bot(self) -> None:
+        row = self.tg_list.currentRow()
+        if not (0 <= row < len(self.tg_bots)):
+            return
+        self.tg_bots.pop(row)
+        self._refresh_tg_list(min(row, len(self.tg_bots) - 1))
+
+    # ------------------------------------------------------------------ log tab
+    @staticmethod
+    def _fmt_duration(sec: int) -> str:
+        sec = max(0, int(sec))
+        h, rem = divmod(sec, 3600)
+        m, s = divmod(rem, 60)
+        if h:
+            return f"{h}h {m:02d}m"
+        if m:
+            return f"{m}m {s:02d}s"
+        return f"{s}s"
+
+    @staticmethod
+    def _kpi_card(title: str) -> tuple[QFrame, QLabel]:
+        card = QFrame()
+        card.setObjectName("pomoKpiCard")
+        card.setStyleSheet(
+            "QFrame#pomoKpiCard {"
+            "  background-color: rgba(128, 128, 128, 0.08);"
+            "  border: 1px solid rgba(128, 128, 128, 0.22);"
+            "  border-radius: 8px;"
+            "}"
+        )
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(2)
+        val = QLabel("–")
+        val.setStyleSheet("font-size: 16px; font-weight: 600;")
+        cap = QLabel(title)
+        cap.setStyleSheet("color: #7a828e; font-size: 11px;")
+        lay.addWidget(val)
+        lay.addWidget(cap)
+        return card, val
+
+    def _log_tab(self, _c: dict) -> QWidget:
+        w = QWidget()
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(10)
+
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(8)
+        for attr, title in (
+            ("_kpi_sessions", "Sessions today"),
+            ("_kpi_cards", "Cards today"),
+            ("_kpi_time", "Focus time"),
+            ("_kpi_cycle", "Cycle status"),
+        ):
+            card, val_lbl = self._kpi_card(title)
+            setattr(self, attr, val_lbl)
+            kpi_row.addWidget(card, 1)
+        outer.addLayout(kpi_row)
+
+        status_box = QFrame()
+        status_box.setObjectName("pomoStatusBox")
+        status_box.setStyleSheet(
+            "QFrame#pomoStatusBox {"
+            "  background-color: rgba(128, 128, 128, 0.06);"
+            "  border: 1px solid rgba(128, 128, 128, 0.18);"
+            "  border-radius: 8px;"
+            "}"
+        )
+        sb_lay = QVBoxLayout(status_box)
+        sb_lay.setContentsMargins(10, 8, 10, 8)
+        sb_lay.setSpacing(2)
+        self.log_status_label = _note_label()
+        self.log_status_label.setStyleSheet("font-size: 12px;")
+        sb_lay.addWidget(self.log_status_label)
+        outer.addWidget(status_box)
+
+        outer.addWidget(_section_heading("Completed sessions today", top_margin=4))
+
+        self.log_table = QTableWidget(0, 6)
+        self.log_table.setHorizontalHeaderLabels(
+            ["#", "Time", "Duration", "Cards", "Retention", "Break"]
+        )
+        self.log_table.setAlternatingRowColors(True)
+        self.log_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.log_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.log_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.log_table.verticalHeader().setVisible(False)
+        self.log_table.setShowGrid(False)
+        self.log_table.setMinimumHeight(230)
+        hdr = self.log_table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setStretchLastSection(False)
+        self.log_table.itemSelectionChanged.connect(self._update_log_detail)
+        outer.addWidget(self.log_table, 1)
+
+        self.log_empty_label = _note_label(
+            "No completed focus sessions logged yet today. Finished sessions appear here "
+            "automatically and stay saved across Anki restarts."
+        )
+        outer.addWidget(self.log_empty_label)
+
+        self.log_detail_label = _note_label()
+        outer.addWidget(self.log_detail_label)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 2, 0, 0)
+        self.log_reset_btn = QPushButton("Reset cycle")
+        self.log_reset_btn.clicked.connect(self._reset_cycle_from_ui)
+        self.log_clear_btn = QPushButton("Clear today\u2019s log\u2026")
+        self.log_clear_btn.clicked.connect(self._clear_log_from_ui)
+        btn_row.addWidget(self.log_reset_btn)
+        btn_row.addWidget(self.log_clear_btn)
+        btn_row.addStretch(1)
+        outer.addLayout(btn_row)
+        return w
+
+    def _refresh_log_tab(self, *_args) -> None:
+        if not hasattr(self, "log_table"):
+            return
+        log = list(pomo.today_log)
+        every = max(1, int(self.cycle.value())) if hasattr(self, "cycle") else max(
+            1, int(conf().get("sessions_before_long_break") or 4)
+        )
+        is_cards = self.card_mode.isChecked() if hasattr(self, "card_mode") else bool(conf().get("card_mode"))
+        card_target = max(1, int(self.card_target.value())) if hasattr(self, "card_target") else max(
+            1, int(conf().get("card_target") or 20)
+        )
+
+        logged_cards = sum(int(e.get("cards") or 0) for e in log)
+        active_cards = (
+            pomo.cards_done
+            if (is_cards and pomo.mode == FOCUS)
+            else (sum(pomo.session.buttons) if pomo.mode == FOCUS else 0)
+        )
+        total_cards = logged_cards + active_cards
+        total_sec = sum(int(e.get("duration_sec") or 0) for e in log)
+        pos_in_cycle = (
+            every
+            if (pomo.mode != FOCUS and pomo.completed > 0 and pomo.completed % every == 0)
+            else (pomo.completed % every)
+        )
+        sessions_left_to_long = every - pos_in_cycle
+
+        self._kpi_sessions.setText(str(len(log)))
+        self._kpi_cards.setText(str(total_cards))
+        self._kpi_time.setText(self._fmt_duration(total_sec) if total_sec else "0m")
+        self._kpi_cycle.setText(f"{pos_in_cycle}/{every}")
+
+        if pomo.mode == FOCUS:
+            if is_cards:
+                prog = f"{pomo.cards_done}/{card_target} cards (global across decks)"
+            else:
+                left = max(0, int(round(pomo.left())))
+                prog = f"{left // 60}:{left % 60:02d} left ({sum(pomo.session.buttons)} cards so far)"
+            next_kind = "Long break" if sessions_left_to_long == 1 else "Short break"
+            when_long = "this session finishes the cycle" if sessions_left_to_long == 1 else f"Long break in {sessions_left_to_long} sessions"
+            self.log_status_label.setText(
+                f"Active focus session #{pomo.completed + 1}: {prog}. "
+                f"Next break: {next_kind} ({when_long}). Progress persists across restarts."
+            )
+        else:
+            break_lbl = PHASE_NAMES.get(pomo.mode, "Break")
+            self.log_status_label.setText(
+                f"Currently in {break_lbl}. Cycle progress: {pos_in_cycle}/{every}. "
+                f"Next focus session will be #{pomo.completed + 1}. Progress persists across restarts."
+            )
+
+        self.log_table.setRowCount(len(log))
+        has_rows = len(log) > 0
+        self.log_table.setVisible(has_rows)
+        self.log_empty_label.setVisible(not has_rows)
+        self.log_clear_btn.setEnabled(has_rows)
+
+        for row, entry in enumerate(log):
+            num_txt = f"#{int(entry.get('num') or row + 1)}"
+            started = str(entry.get("started_at") or "–")
+            ended = str(entry.get("ended_at") or "–")
+            time_txt = f"{started} \u2013 {ended}"
+            dur_txt = self._fmt_duration(int(entry.get("duration_sec") or 0))
+            cards_n = int(entry.get("cards") or 0)
+            target_n = int(entry.get("target") or 0)
+            cards_txt = (
+                f"{cards_n}/{target_n}"
+                if (entry.get("mode") == "cards" and target_n > 0)
+                else str(cards_n)
+            )
+            ret = entry.get("retention")
+            ret_txt = f"{int(ret)}%" if ret is not None else "–"
+            brk = "Long" if entry.get("break_kind") == LONG else "Short"
+
+            for col, text in enumerate((num_txt, time_txt, dur_txt, cards_txt, ret_txt, brk)):
+                item = QTableWidgetItem(text)
+                if col != 1:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.log_table.setItem(row, col, item)
+
+        if has_rows:
+            self.log_table.selectRow(len(log) - 1)
+        self._update_log_detail()
+
+    def _update_log_detail(self, *_args) -> None:
+        if not hasattr(self, "log_detail_label"):
+            return
+        log = list(pomo.today_log)
+        if not log:
+            self.log_detail_label.setText("")
+            return
+        rows = self.log_table.selectionModel().selectedRows() if self.log_table.selectionModel() else []
+        idx = rows[0].row() if rows else (len(log) - 1)
+        if not (0 <= idx < len(log)):
+            self.log_detail_label.setText("")
+            return
+        e = log[idx]
+        per_card = f" · {int(e['per_card'])}s/card" if e.get("per_card") is not None else ""
+        self.log_detail_label.setText(
+            f"Session #{int(e.get('num') or idx + 1)}: "
+            f"Again {int(e.get('again') or 0)} · Hard {int(e.get('hard') or 0)} · "
+            f"Good {int(e.get('good') or 0)} · Easy {int(e.get('easy') or 0)} · "
+            f"New {int(e.get('new') or 0)}{per_card}"
+        )
+
+    def _clear_log_from_ui(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Clear today's session log",
+            "Remove all completed sessions from today's log? Your current session progress is kept.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        pomo.clear_today_log()
+        self._refresh_log_tab()
+
+    def _reset_cycle_from_ui(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Reset cycle",
+            "Reset completed sessions in the current cycle back to 0 and restart this phase? Today's logged sessions remain saved.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        pomo.reset_cycle()
+        self._refresh_log_tab()
+
+    # ------------------------------------------------------------------ values
+    def values(self) -> dict:
+        lat, lng = self._location()
+        first_bot = self.tg_bots[0] if self.tg_bots else {}
+        return dict(
+            card_mode=self.card_mode.isChecked(),
+            card_target=self.card_target.value(),
+            menubar_counter=self.menubar_counter.isChecked(),
+            focus_minutes=self.focus.value(),
+            short_break_minutes=self.short.value(),
+            long_break_minutes=self.long.value(),
+            sessions_before_long_break=self.cycle.value(),
+            position=self.position.currentData(),
+            thread_position=self.thread_position.currentData(),
+            custom_position=self._saved_custom_position,
+            draggable=self.draggable.isChecked(),
+            size=self.size.value(),
+            idle_opacity=self.opacity.value(),
+            focus_color=self.focus_color.value,
+            break_color=self.break_color.value,
+            overtime_color=self.overtime_color.value or DEFAULTS["overtime_color"],
+            answer_feedback=self.answer_feedback.isChecked(),
+            answer_feedback_target=self.answer_feedback_target.currentData(),
+            glow_size=self.glow_size.value(),
+            again_color=self.again_color.value or DEFAULTS["again_color"],
+            hard_color=self.hard_color.value or DEFAULTS["hard_color"],
+            good_color=self.good_color.value or DEFAULTS["good_color"],
+            easy_color=self.easy_color.value or DEFAULTS["easy_color"],
+            show_time=self.show_time.isChecked(),
+            show_thread=self.show_thread.isChecked(),
+            break_screen=self.break_screen.isChecked(),
+            break_tolerance_seconds=self.break_tolerance.value(),
+            auto_sync_on_break=self.auto_sync_on_break.isChecked(),
+            triple_space_skip=self.triple_space_skip.isChecked(),
+            break_end_action=self.break_end_action.currentData(),
+            chime=self.chime.isChecked(),
+            focus_coach=self.coach_on.isChecked(),
+            sound=self.sound.currentData(),
+            sound_volume=self.sound_volume.value(),
+            sound_during=self.sound_during.currentData(),
+            auto_start_on_review=self.auto_review.isChecked(),
+            auto_start_breaks=self.auto_breaks.isChecked(),
+            auto_start_focus=self.auto_focus.isChecked(),
+            pause_when_leaving_review=self.pause_leave.isChecked(),
+            allow_pause=self.allow_pause.isChecked(),
+            pause_penalty=self.penalty.isChecked(),
+            pause_penalty_minutes=self.penalty_minutes.value(),
+            shortcut=self.shortcut.keySequence().toString() or DEFAULTS["shortcut"],
+            prayer_breaks=self.prayer_on.isChecked(),
+            prayer_city=self.city.currentData() or "",
+            prayer_latitude=lat,
+            prayer_longitude=lng,
+            prayer_method=self.method.currentData(),
+            prayer_asr=self.asr.currentData(),
+            prayer_high_latitude=self.high_lat.currentData(),
+            prayer_list=[n for n in pt.PRAYERS if self.prayer_checks[n].isChecked()],
+            prayer_break_minutes=self.prayer_length.value(),
+            prayer_delay_minutes=self.prayer_delay.value(),
+            prayer_heads_up_minutes=self.heads_up.value(),
+            prayer_allow_end_early=self.allow_end.isChecked(),
+            prayer_adjust={n: self.prayer_tweaks[n].value() for n in pt.PRAYERS},
+            your_name=self.name.text().strip(),
+            message_mode=self.message_mode.currentData(),
+            message_types=[k for k, _l in messages.KINDS if self.message_boxes[k].isChecked()],
+            custom_messages=[
+                line.strip() for line in self.custom_messages.toPlainText().splitlines() if line.strip()
+            ],
+            break_games=self.games_on.isChecked(),
+            break_stats=self.stats_on.isChecked(),
+            telegram_enabled=self.tg_on.isChecked(),
+            telegram_bots=[_normalize_bot(b, i + 1) for i, b in enumerate(self.tg_bots)],
+            telegram_bot_token=str(first_bot.get("bot_token") or ""),
+            telegram_chat_id=str(first_bot.get("chat_id") or ""),
+            telegram_message=str(first_bot.get("message") or DEFAULTS["telegram_message"]),
+            telegram_heads_up_seconds=int(first_bot.get("heads_up_seconds") or 0),
+            telegram_heads_up_message=str(
+                first_bot.get("heads_up_message") or DEFAULTS["telegram_heads_up_message"]
+            ),
+            telegram_nag_minutes=int(first_bot.get("nag_minutes") or 0),
+            telegram_nag_message=str(
+                first_bot.get("nag_message") or DEFAULTS["telegram_nag_message"]
+            ),
+        )
+
+    def preview(self, *_args) -> None:
+        pomo.push(preview=self.values())
+
+    def reject(self) -> None:
+        pomo.push()  # drop the preview
+        super().reject()
+
+    def save(self) -> None:
+        old_len = Pomodoro.length(pomo.mode)
+        old_card_mode = bool(conf().get("card_mode"))
+        c = conf()
+        c.update(self.values())
+        mw.addonManager.writeConfig(ADDON, c)
+        if pomo.mode != FOCUS:
+            pomo.new_message(c)  # reflect new message choices right away
+
+        if pomo.mode == FOCUS and bool(c.get("card_mode")) != old_card_mode:
+            if c.get("card_mode"):
+                pomo.running = False
+                pomo.ticker.stop()
+            else:
+                pomo.total = Pomodoro.length(FOCUS)
+                pomo.remaining = pomo.total
+
+        # A phase that hasn't started yet picks up its new length right away;
+        # a phase in progress keeps going and the change applies from the next one.
+        if not pomo.running and abs(pomo.remaining - old_len) < 1:
+            pomo.total = Pomodoro.length(pomo.mode)
+            pomo.remaining = pomo.total
+
+        act = _menu_actions.get("toggle")
+        if act is not None:
+            act.setShortcut(QKeySequence(c["shortcut"]))
+
+        if c["prayer_breaks"] and PrayerGuard.location(c) is None:
+            tooltip("Prayer pauses need a location. Choose one in Settings \u2192 Prayer times.", period=5000)
+
+        self.accept()
+        guard.check()
+        pomo.push()
+
+
+def open_settings(*_args, tab: int | None = None) -> None:
+    SettingsDialog(mw, initial_tab=tab).exec()
+
+
+# --------------------------------------------------------------------------- wiring
+
+
+def _setup_reviewer_locks() -> None:
+    """Wraps Reviewer and AnkiQt methods so review actions are disabled during breaks."""
+    reviewer_methods = (
+        "onEnterKey",
+        "_showAnswer",
+        "_answerCard",
+        "showContextMenu",
+        "replayAudio",
+        "on_pause_audio",
+        "on_seek_backward",
+        "on_seek_forward",
+        "onRecordVoice",
+        "onReplayRecorded",
+        "bury_current_card",
+        "bury_current_note",
+        "suspend_current_card",
+        "suspend_current_note",
+        "delete_current_note",
+        "toggle_mark_on_current_note",
+        "set_flag_on_current_card",
+        "on_set_due",
+        "forget_current_card",
+        "onOptions",
+        "on_card_info",
+        "on_previous_card_info",
+        "on_create_copy",
+        "toggle_auto_advance",
+    )
+
+    for method_name in reviewer_methods:
+        if not hasattr(Reviewer, method_name):
+            continue
+
+        def _make_wrapper():
+            def _wrapped(self, *args, **kwargs):
+                _old = kwargs.pop("_old")
+                if getattr(mw, "state", None) == "review" and pomo.is_break_covered():
+                    return None
+                return _old(self, *args, **kwargs)
+
+            return _wrapped
+
+        setattr(Reviewer, method_name, wrap(getattr(Reviewer, method_name), _make_wrapper(), "around"))
+
+    if hasattr(Reviewer, "_linkHandler"):
+        def _wrap_link_handler(self, url, *args, **kwargs):
+            _old = kwargs.pop("_old")
+            if getattr(mw, "state", None) == "review" and pomo.is_break_covered():
+                u = str(url or "")
+                # Only block user-initiated review actions; always let Anki internal
+                # lifecycle/render bridge signals (statesMutated, qaPresented,
+                # qaPaintPending, qaPaintRetry, repaintNeeded, updateToolbar, etc.) pass through.
+                if u in ("ans", "edit", "more") or u.startswith(("ease", "play:")):
+                    return None
+            return _old(self, url, *args, **kwargs)
+
+        Reviewer._linkHandler = wrap(Reviewer._linkHandler, _wrap_link_handler, "around")
+
+    if hasattr(Reviewer, "nextCard"):
+        def _wrap_next_card(self, *args, **kwargs):
+            _old = kwargs.pop("_old")
+            if (
+                mw is not None
+                and getattr(mw, "state", None) == "review"
+                and (pomo._pending_natural_break or pomo.is_break_covered())
+                and hasattr(mw, "moveToState")
+            ):
+                orig_move = mw.moveToState
+                intercepted = [False]
+
+                def _guarded_move(state, *m_args, **m_kwargs):
+                    if state == "overview" and (
+                        pomo._pending_natural_break or pomo.is_break_covered()
+                    ):
+                        intercepted[0] = True
+                        return None
+                    return orig_move(state, *m_args, **m_kwargs)
+
+                mw.moveToState = _guarded_move
+                try:
+                    res = _old(self, *args, **kwargs)
+                finally:
+                    if getattr(mw, "moveToState", None) is _guarded_move:
+                        mw.moveToState = orig_move
+                if intercepted[0]:
+                    pomo._consume_pending_natural_break()
+                    pomo.push()
+                return res
+            return _old(self, *args, **kwargs)
+
+        Reviewer.nextCard = wrap(Reviewer.nextCard, _wrap_next_card, "around")
+
+    if mw is not None:
+        anki_qt_cls = mw.__class__
+        if hasattr(anki_qt_cls, "onEditCurrent"):
+            def _wrap_edit(self, *args, **kwargs):
+                _old = kwargs.pop("_old")
+                if getattr(self, "state", None) == "review" and pomo.is_break_covered():
+                    return None
+                return _old(self, *args, **kwargs)
+
+            anki_qt_cls.onEditCurrent = wrap(anki_qt_cls.onEditCurrent, _wrap_edit, "around")
+
+        if hasattr(anki_qt_cls, "undo"):
+            def _wrap_undo(self, *args, **kwargs):
+                _old = kwargs.pop("_old")
+                if getattr(self, "state", None) == "review" and pomo.is_break_covered():
+                    if pomo.is_tolerance_active():
+                        pomo._undo_in_flight = True
+                        pomo.tolerance_timer.stop()
+                        res = _old(self, *args, **kwargs)
+                        QTimer.singleShot(
+                            180,
+                            lambda: pomo.revert_break_on_undo() if pomo._undo_in_flight else None,
+                        )
+                        return res
+                    return None
+                return _old(self, *args, **kwargs)
+
+            anki_qt_cls.undo = wrap(anki_qt_cls.undo, _wrap_undo, "around")
+
+        if hasattr(anki_qt_cls, "setStateShortcuts"):
+            def _after_set_shortcuts(self, *_args, **_kwargs) -> None:
+                _sync_reviewer_lock()
+
+            anki_qt_cls.setStateShortcuts = wrap(
+                anki_qt_cls.setStateShortcuts, _after_set_shortcuts, "after"
+            )
+
+
+def on_state_shortcuts_will_change(state: str, shortcuts: list) -> None:
+    if state != "review":
+        return
+    for i, item in enumerate(shortcuts):
+        if not isinstance(item, tuple) or len(item) < 2:
+            continue
+        key, fn = item[0], item[1]
+        if key == " " and callable(fn):
+            def _wrap_space(_fn=fn):
+                if pomo.is_break_covered() and not _praying():
+                    pomo.register_break_space_press()
+                    return None
+                return _fn()
+
+            shortcuts[i] = (key, _wrap_space, *item[2:])
+
+
+gui_hooks.webview_will_set_content.append(on_webview_will_set_content)
+gui_hooks.webview_did_receive_js_message.append(on_js_message)
+gui_hooks.reviewer_did_show_question.append(on_show_question)
+if hasattr(gui_hooks, "reviewer_did_show_answer"):
+    gui_hooks.reviewer_did_show_answer.append(on_show_answer)
+gui_hooks.state_did_change.append(on_state_change)
+if hasattr(gui_hooks, "state_shortcuts_will_change"):
+    gui_hooks.state_shortcuts_will_change.append(on_state_shortcuts_will_change)
+if hasattr(gui_hooks, "reviewer_did_answer_card"):
+    gui_hooks.reviewer_did_answer_card.append(on_did_answer)
+if hasattr(gui_hooks, "reviewer_will_answer_card"):
+    gui_hooks.reviewer_will_answer_card.append(on_will_answer)
+if hasattr(gui_hooks, "state_did_undo"):
+    gui_hooks.state_did_undo.append(on_state_did_undo)
+gui_hooks.profile_will_close.append(on_profile_close)
+if hasattr(gui_hooks, "profile_did_open"):
+    gui_hooks.profile_did_open.append(on_profile_open)
+if hasattr(gui_hooks, "theme_did_change"):
+    gui_hooks.theme_did_change.append(on_theme_change)
+
+_setup_reviewer_locks()
+mw.addonManager.setConfigAction(ADDON, open_settings)
+setup_menu()

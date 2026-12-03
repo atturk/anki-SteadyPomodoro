@@ -1,0 +1,7 @@
+meta.json
+user_files/
+__pycache__/
+*.pyc
+*.pyo
+*.ankiaddon
+.DS_Store

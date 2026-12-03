@@ -1,0 +1,111 @@
+<div id="sp-root" class="sp-bottom sp-right sp-thread-bottom sp-paused sp-focus">
+  <div id="sp-thread"><div id="sp-thread-glow"></div><div id="sp-thread-fill"></div></div>
+
+  <div id="sp-pill">
+    <span id="sp-dot" data-cmd="toggle" title="Start or pause"></span>
+    <span id="sp-time" data-cmd="toggle" title="Start or pause">25:00</span>
+    <span id="sp-note"></span>
+    <span id="sp-nudge">
+      <span id="sp-nudge-text"></span>
+      <span class="sp-nudge-act" role="button" id="sp-nudge-go" data-cmd="breaknow"></span>
+      <span class="sp-nudge-x" role="button" data-cmd="nudgeoff" title="Not now">
+        <svg viewBox="0 0 16 16"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>
+      </span>
+    </span>
+    <span id="sp-controls">
+      <span class="sp-btn" role="button" data-cmd="toggle" title="Start or pause">
+        <svg viewBox="0 0 16 16" class="sp-ico-pause"><path d="M6 4v8M10 4v8"/></svg>
+        <svg viewBox="0 0 16 16" class="sp-ico-play"><path class="sp-solid" d="M5.5 3.8v8.4a.5.5 0 0 0 .76.43l6.7-4.2a.5.5 0 0 0 0-.86l-6.7-4.2a.5.5 0 0 0-.76.43z"/></svg>
+      </span>
+      <span class="sp-btn" role="button" data-cmd="reset" title="Restart this phase">
+        <svg viewBox="0 0 16 16"><path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4"/><path d="M3.4 2.6v2.6h2.6"/></svg>
+      </span>
+      <span class="sp-btn" role="button" data-cmd="skip" title="Skip to next phase">
+        <svg viewBox="0 0 16 16"><path d="M4 4l4.5 4L4 12"/><path d="M11.5 4v8"/></svg>
+      </span>
+      <span class="sp-btn sp-sound-btn" role="button" data-local="mute" title="Mute the background sound">
+        <svg viewBox="0 0 16 16" class="sp-ico-sound"><path class="sp-solid" d="M3 6.2h2.2L8.4 3.6v8.8L5.2 9.8H3z"/><path d="M10.6 5.6a3.4 3.4 0 0 1 0 4.8M12.4 3.9a5.8 5.8 0 0 1 0 8.2"/></svg><svg viewBox="0 0 16 16" class="sp-ico-muted"><path class="sp-solid" d="M3 6.2h2.2L8.4 3.6v8.8L5.2 9.8H3z"/><path d="M10.8 6.2l3 3.6M13.8 6.2l-3 3.6"/></svg>
+      </span>
+      <span class="sp-btn" role="button" data-cmd="settings" title="Settings">
+        <svg viewBox="0 0 16 16"><path d="M3 5h10M3 11h10"/><circle cx="6" cy="5" r="1.6" class="sp-solid"/><circle cx="10.5" cy="11" r="1.6" class="sp-solid"/></svg>
+      </span>
+    </span>
+  </div>
+
+  <div id="sp-break" aria-live="polite">
+    <div class="sp-break-inner">
+      <div class="sp-b-info">
+        <div id="sp-break-label">Short break</div>
+        <div id="sp-break-time"><span id="sp-break-time-wrap"><span id="sp-break-plus">+</span><span id="sp-break-digits"><span id="sp-break-m">5</span><span class="sp-colon">:</span><span id="sp-break-s">00</span></span></span></div>
+        <div id="sp-break-greeting"></div>
+        <div id="sp-break-arabic" lang="ar" dir="rtl"></div>
+        <div id="sp-break-hint" class="sp-hint">Look away, stand up, drink some water.</div>
+        <div id="sp-break-source"></div>
+        <div id="sp-msg-nav">
+          <span class="sp-msg-arrow" role="button" id="sp-msg-prev" data-cmd="msgprev" title="Previous message">
+            <svg viewBox="0 0 16 16"><path d="M10 3.5L5.5 8 10 12.5"/></svg>
+          </span>
+          <span class="sp-msg-arrow" role="button" data-cmd="msgnext" title="Another message">
+            <svg viewBox="0 0 16 16"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+          </span>
+        </div>
+        <div id="sp-break-meta"></div>
+        <div id="sp-coach-line"></div>
+        <div class="sp-break-actions">
+          <span class="sp-text-btn" role="button" id="sp-break-toggle" data-cmd="toggle">Start break</span>
+          <span class="sp-text-btn sp-quiet" role="button" id="sp-break-skip" data-cmd="skip">Skip break</span>
+          <span class="sp-text-btn sp-quiet sp-sound-btn sp-icon-btn" role="button" data-local="mute" title="Mute the background sound for this break">
+            <svg viewBox="0 0 16 16" class="sp-ico-sound"><path class="sp-solid" d="M3 6.2h2.2L8.4 3.6v8.8L5.2 9.8H3z"/><path d="M10.6 5.6a3.4 3.4 0 0 1 0 4.8M12.4 3.9a5.8 5.8 0 0 1 0 8.2"/></svg><svg viewBox="0 0 16 16" class="sp-ico-muted"><path class="sp-solid" d="M3 6.2h2.2L8.4 3.6v8.8L5.2 9.8H3z"/><path d="M10.8 6.2l3 3.6M13.8 6.2l-3 3.6"/></svg>
+          </span>
+        </div>
+        <div id="sp-break-expired-hint">Click anywhere to return to reviews</div>
+      </div>
+      <div class="sp-b-stats">
+        <div id="sp-stats">
+          <div class="sp-stat-row">
+            <div class="sp-stat"><b id="sp-st-cards"></b><span>cards</span></div>
+            <div class="sp-stat" id="sp-st-ret-box" title="Reviews you didn't press Again on"><b id="sp-st-ret"></b><span>retention</span></div>
+            <div class="sp-stat" id="sp-st-pace-box"><b id="sp-st-pace"></b><span>per card</span></div>
+            <div class="sp-stat"><b id="sp-st-new"></b><span>new</span></div>
+          </div>
+          <div class="sp-st-split">
+            <div id="sp-st-bar"><i class="sp-a"></i><i class="sp-h"></i><i class="sp-g"></i><i class="sp-e"></i></div>
+            <div id="sp-st-legend"></div>
+          </div>
+          <div id="sp-st-empty">No cards answered in that session.</div>
+          <div class="sp-st-tail">
+            <div id="sp-st-today"></div>
+            <div id="sp-st-left"></div>
+            <div id="sp-st-progress">
+              <div class="sp-prog-head">
+                <span class="sp-prog-label">Today's progress</span>
+                <span id="sp-prog-val"></span>
+              </div>
+              <div id="sp-prog-track"><div id="sp-prog-fill"></div></div>
+            </div>
+            <div id="sp-st-chart-box">
+              <div class="sp-chart-head">
+                <span id="sp-chart-title">Today's sessions</span>
+                <span id="sp-chart-hover"></span>
+              </div>
+              <div id="sp-st-chart"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="sp-b-game"><div id="sp-game"></div></div>
+    </div>
+  </div>
+
+  <div id="sp-prayer" aria-live="polite">
+    <div class="sp-break-inner">
+      <div id="sp-prayer-ar" lang="ar" dir="rtl"></div>
+      <div id="sp-prayer-label"></div>
+      <div id="sp-prayer-time">15:00</div>
+      <div class="sp-hint">Time to pray. Your reviews pick up again when this reaches zero.</div>
+      <div class="sp-break-actions">
+        <span class="sp-text-btn" role="button" id="sp-prayer-end" data-cmd="prayed">I've prayed</span>
+      </div>
+    </div>
+  </div>
+</div>

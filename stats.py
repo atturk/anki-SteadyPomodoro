@@ -1,0 +1,182 @@
+"""
+Review stats for the break screen.
+
+Each answer is read back from Anki's review log, so the numbers match Anki's own
+stats: which button was pressed, whether the card was new, learning or a review,
+and how long you spent on it.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+
+# revlog.type: 0 learning, 1 review, 2 relearning, 3 filtered (early review).
+# 4 and 5 are manual reschedules, which aren't real answers.
+ANSWER_TYPES = (0, 1, 2, 3)
+REVIEW_TYPES = (1, 3)
+
+
+def _pct(passed: int, total: int):
+    return round(100 * passed / total) if total else None
+
+
+class SessionStats:
+    """Answers given during the current (or just finished) focus session."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.buttons = [0, 0, 0, 0]  # again, hard, good, easy
+        self.new = 0
+        self.reviews = 0
+        self.reviews_passed = 0
+        self.ms = 0
+        self.review_log: list = []  # (ease, ms) for each review card, in order, for the focus coach
+        self._history: list = []    # (ease, kind, ms, is_new) for each recorded answer, for undo
+        self.started_at: float | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "buttons": list(self.buttons),
+            "new": int(self.new),
+            "reviews": int(self.reviews),
+            "reviews_passed": int(self.reviews_passed),
+            "ms": int(self.ms),
+            "review_log": [list(x) for x in self.review_log],
+            "history": [list(x) for x in self._history],
+            "started_at": self.started_at,
+        }
+
+    def from_dict(self, data: dict) -> None:
+        self.reset()
+        if not isinstance(data, dict):
+            return
+        btns = data.get("buttons")
+        if isinstance(btns, list) and len(btns) == 4:
+            self.buttons = [max(0, int(x or 0)) for x in btns]
+        self.new = max(0, int(data.get("new") or 0))
+        self.reviews = max(0, int(data.get("reviews") or 0))
+        self.reviews_passed = max(0, int(data.get("reviews_passed") or 0))
+        self.ms = max(0, int(data.get("ms") or 0))
+        rlog = data.get("review_log")
+        if isinstance(rlog, list):
+            self.review_log = [tuple(x) for x in rlog if isinstance(x, (list, tuple)) and len(x) == 2]
+        hist = data.get("history")
+        if isinstance(hist, list):
+            self._history = [tuple(x) for x in hist if isinstance(x, (list, tuple)) and len(x) == 4]
+        try:
+            sa = data.get("started_at")
+            self.started_at = float(sa) if sa is not None else None
+        except (TypeError, ValueError):
+            self.started_at = None
+
+    def record(self, col, card_id: int) -> None:
+        try:
+            row = col.db.first(
+                "select ease, type, time from revlog where cid = ? order by id desc limit 1",
+                card_id,
+            )
+        except Exception:
+            return
+        if not row:
+            return
+        ease, kind, ms = row
+        if kind not in ANSWER_TYPES or not 1 <= ease <= 4:
+            return
+        if self.started_at is None:
+            self.started_at = time.time()
+        ms_val = max(0, int(ms or 0))
+        self.buttons[ease - 1] += 1
+        self.ms += ms_val
+        is_new = False
+        if kind == 0:
+            # The first answer on a brand-new card is logged as learning.
+            try:
+                seen_before = col.db.scalar(
+                    "select count() from revlog where cid = ? and type in (0, 1, 2, 3)", card_id
+                )
+                if seen_before == 1:
+                    self.new += 1
+                    is_new = True
+            except Exception:
+                pass
+        if kind in REVIEW_TYPES:
+            self.review_log.append((ease, ms_val))
+            self.reviews += 1
+            if ease > 1:
+                self.reviews_passed += 1
+        self._history.append((ease, kind, ms_val, is_new))
+
+    def undo(self) -> None:
+        if not self._history:
+            return
+        ease, kind, ms_val, is_new = self._history.pop()
+        self.buttons[ease - 1] = max(0, self.buttons[ease - 1] - 1)
+        self.ms = max(0, self.ms - ms_val)
+        if is_new:
+            self.new = max(0, self.new - 1)
+        if kind in REVIEW_TYPES:
+            if self.review_log:
+                self.review_log.pop()
+            self.reviews = max(0, self.reviews - 1)
+            if ease > 1:
+                self.reviews_passed = max(0, self.reviews_passed - 1)
+
+    def payload(self, col, focus_seconds: float, card_mode: bool = False, card_target: int = 20) -> dict:
+        cards = sum(self.buttons)
+        out = {
+            "cards": cards,
+            "again": self.buttons[0],
+            "hard": self.buttons[1],
+            "good": self.buttons[2],
+            "easy": self.buttons[3],
+            "new": self.new,
+            "retention": _pct(self.reviews_passed, self.reviews),
+            "per_card": round(self.ms / 1000 / cards) if cards else None,
+            "today_cards": None,
+            "today_retention": None,
+        }
+        out.update(today(col))
+        out.update(finish_line(col, out, focus_seconds, card_mode=card_mode, card_target=card_target))
+        return out
+
+
+def today(col) -> dict:
+    """Totals since Anki's day started (respects your 'next day starts at' setting)."""
+    try:
+        since = (col.sched.day_cutoff - 86400) * 1000
+        cards, reviews, passed, ms = col.db.first(
+            "select count(), "
+            "sum(case when type in (1, 3) then 1 else 0 end), "
+            "sum(case when type in (1, 3) and ease > 1 then 1 else 0 end), "
+            "sum(time) "
+            "from revlog where id > ? and type in (0, 1, 2, 3)",
+            since,
+        )
+    except Exception:
+        return {}
+    return {
+        "today_cards": cards or 0,
+        "today_retention": _pct(passed or 0, reviews or 0),
+        "today_per_card": (ms or 0) / 1000 / cards if cards else None,
+    }
+
+
+def finish_line(col, out: dict, focus_seconds: float, card_mode: bool = False, card_target: int = 20) -> dict:
+    """Cards still due in the deck you're studying, and roughly how many focus sessions that is."""
+    try:
+        left = sum(col.sched.counts())
+    except Exception:
+        return {}
+    sessions = None
+    if left:
+        if card_mode and card_target > 0:
+            sessions = max(1, math.ceil(left / card_target))
+        else:
+            # Your pace from the session you just did, or from today if that session was empty.
+            pace = out.get("per_card") or out.get("today_per_card")
+            if pace and focus_seconds > 0:
+                sessions = max(1, math.ceil(left * pace / focus_seconds))
+    return {"left": left, "sessions_left": sessions}
