@@ -1362,6 +1362,9 @@ class Pomodoro:
     def skip(self) -> None:
         if self._blocked():
             return
+        if self.mode != FOCUS and self.break_expired:
+            self.dismiss_expired_break()
+            return
         self._pending_natural_break = False
         self._end_tolerance_early()
         self.break_expired = False
@@ -2306,6 +2309,7 @@ def on_js_message(handled, message: str, context):
         "msgprev": pomo.prev_message,
         "undo": _trigger_tolerance_undo,
         "dismissbreak": pomo.dismiss_expired_break,
+        "togglebreakscreen": pomo.toggle_break_screen,
         "quizclose": pomo.close_quiz,
         "quiznext": pomo.next_quiz,
         "quizprev": pomo.prev_quiz,

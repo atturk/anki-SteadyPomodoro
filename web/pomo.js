@@ -234,6 +234,15 @@
     root.classList.toggle("sp-has-game", !!s.game_on && !quizOpen);
     if (window.SteadyGames) window.SteadyGames.show(covered && s.game_on && !s.tolerance && !quizOpen);
     $("sp-break-toggle").title = s.running ? "Pause break" : "Start break";
+    var dotEl = $("sp-dot");
+    if (dotEl) {
+      if (s.mode !== "focus") dotEl.title = "Show break screen";
+      else dotEl.title = (s.card_mode || s.locked) ? "" : "Start or pause";
+    }
+    var skipPillBtn = document.querySelector('#sp-controls [data-cmd="skip"]');
+    if (skipPillBtn) {
+      skipPillBtn.title = s.mode !== "focus" ? "Start next focus session" : "Skip to next phase";
+    }
     renderQuiz(s.quiz);
     var done = s.completed % s.cycle;
     if (done === 0 && s.completed > 0) done = s.cycle;
@@ -1013,10 +1022,18 @@
         send("dismissbreak");
         return;
       }
+      if (state && state.mode !== "focus" && !state.tolerance) {
+        if (e.target.closest("#sp-dot") || (state.expired && e.target.closest("#sp-time"))) {
+          e.preventDefault();
+          e.stopPropagation();
+          send("togglebreakscreen");
+          return;
+        }
+      }
       var el = e.target.closest("[data-cmd]");
       if (!el) return;
       if (el.dataset.cmd === "toggle" && state && state.card_mode && state.mode === "focus") return;
-      if (state && state.expired && (el.dataset.cmd === "toggle" || el.dataset.cmd === "skip")) return;
+      if (state && state.expired && el.dataset.cmd === "toggle") return;
       e.preventDefault();
       e.stopPropagation();
       send(el.dataset.cmd);

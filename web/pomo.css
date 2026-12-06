@@ -34,8 +34,8 @@
   --sp-hover-edge: rgba(228, 230, 233, 0.08);
 }
 #sp-root.sp-rest { --sp-accent: var(--sp-rest); }
-#sp-root:not(.sp-in-review) #sp-pill,
-#sp-root:not(.sp-in-review) #sp-thread { display: none; }
+#sp-root.sp-focus:not(.sp-in-review) #sp-pill,
+#sp-root.sp-focus:not(.sp-in-review) #sp-thread { display: none; }
 html.sp-lock-scroll, html.sp-lock-scroll body {
   overflow: hidden !important;
   height: 100% !important;
@@ -314,8 +314,13 @@ html.sp-lock-scroll, html.sp-lock-scroll body {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.34; }
 }
-#sp-root.sp-break-paused #sp-break-digits {
+#sp-root.sp-break-paused #sp-break-digits,
+#sp-root.sp-break-paused #sp-time {
   color: var(--sp-paused);
+  animation: sp-paused-pulse 1.55s ease-in-out infinite;
+}
+#sp-root.sp-break-paused #sp-dot {
+  box-shadow: 0 0 0 0.125em var(--sp-paused) inset;
   animation: sp-paused-pulse 1.55s ease-in-out infinite;
 }
 #sp-break-plus {
@@ -347,7 +352,15 @@ html.sp-lock-scroll, html.sp-lock-scroll body {
 #sp-root.sp-expired #sp-time {
   color: var(--sp-overtime);
 }
-#sp-root.sp-expired-blink #sp-break-time {
+#sp-root.sp-expired #sp-dot {
+  background: var(--sp-overtime);
+  box-shadow: 0 0 0 0.125em var(--sp-overtime) inset;
+}
+#sp-root.sp-expired #sp-controls [data-cmd="toggle"] {
+  display: none;
+}
+#sp-root.sp-expired-blink #sp-break-time,
+#sp-root.sp-expired-blink #sp-time {
   animation: sp-expired-blink-anim 1.05s ease-in-out infinite;
 }
 #sp-root.sp-expired #sp-break {

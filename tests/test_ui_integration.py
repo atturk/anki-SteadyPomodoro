@@ -586,6 +586,24 @@ def main() -> int:
             assert pomo.is_break_covered() is False
             assert timer_resets[0] == before_resets + 1, "card.start_timer() must reset when break cover lifts"
             pomo.toggle_break_screen()
+            # Test steadypomo:togglebreakscreen JS message and skip() during overtime
+            mod.on_js_message(None, "steadypomo:togglebreakscreen", None)
+            assert pomo.break_screen_hidden is True
+            mod.on_js_message(None, "steadypomo:togglebreakscreen", None)
+            assert pomo.break_screen_hidden is False
+
+            # Simulate overtime (break_expired=True) and skip from floating island -> dismisses cleanly & resets card timer
+            pomo.break_expired = True
+            pomo.expired_at = 1000.0
+            pomo.running = False
+            pomo.break_started_wall -= 100
+            breaks_before = len(pomo.today_breaks)
+            resets_before_skip = timer_resets[0]
+            pomo.skip()
+            assert pomo.mode == mod.FOCUS
+            assert pomo.break_expired is False
+            assert len(pomo.today_breaks) == breaks_before + 1
+            assert timer_resets[0] == resets_before_skip + 1
             print("QUIZ_FLOW_OK")
         finally:
             mod.quiz.generate_quizzes_for_notes = orig_gen
@@ -685,8 +703,9 @@ def main() -> int:
         edit_dlg.close()
         bank_dlg.close()
 
-        # Skip back to FOCUS cleanly
-        pomo.skip()
+        # Skip back to FOCUS cleanly if not already in FOCUS
+        if pomo.mode != mod.FOCUS:
+            pomo.skip()
         assert pomo.mode == mod.FOCUS
 
         if all_issues:
