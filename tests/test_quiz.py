@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ADDON_DIR = Path(__file__).resolve().parent.parent
+
+
+def _load_module(name: str):
+    spec = importlib.util.spec_from_file_location(name, ADDON_DIR / f"{name}.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+quiz = _load_module("quiz")
+stats = _load_module("stats")
+
+
+class DummyNote:
+    def __init__(self, nid: int, fields_dict: dict[str, str]):
+        self.id = nid
+        self._d = fields_dict
+
+    def keys(self):
+        return list(self._d.keys())
+
+    def __getitem__(self, k):
+        return self._d[k]
+
+
+class DummyCol:
+    def __init__(self, rev_map: dict[int, tuple], card_to_note: dict[int, int]):
+        class DB:
+            def __init__(self):
+                self._rev_map = rev_map
+                self._card_to_note = card_to_note
+
+            def first(self, _sql, cid):
+                return self._rev_map.get(cid)
+
+            def scalar(self, sql, cid):
+                if "from cards" in sql:
+                    return self._card_to_note.get(cid)
+                return 2
+
+        self.db = DB()
+
+
+class TestQuizModule(unittest.TestCase):
+    def test_clean_field_and_extract_note(self):
+        raw = "<style>.x{color:red}</style><div>{{c1::Furosemide::loop diuretic}} causes <b>hypokalemia</b> [sound:a.mp3]</div>"
+        self.assertEqual(quiz.clean_field_text(raw), "Furosemide causes hypokalemia")
+
+        note = DummyNote(
+            1001,
+            {
+                "Text": "Loop diuretics inhibit {{c1::NKCC2}} in the thick ascending limb.",
+                "Extra": "<p>Leads to metabolic alkalosis &amp; hypokalemia.</p>",
+                "Lecture Notes": "Should be ignored when Text+Extra exist.",
+            },
+        )
+        payload = quiz.extract_note_payload(note, max_chars=700)
+        assert payload is not None
+        self.assertEqual(payload["nid"], 1001)
+        self.assertIn("NKCC2", payload["text"])
+        self.assertIn("metabolic alkalosis & hypokalemia", payload["text"])
+        self.assertNotIn("Should be ignored", payload["text"])
+
+        long_note = DummyNote(1002, {"Front": "A" * 900, "Back": "B" * 200})
+        short = quiz.extract_note_payload(long_note, max_chars=120)
+        assert short is not None
+        self.assertLessEqual(len(short["text"]), 120)
+        self.assertTrue(short["text"].endswith("…"))
+
+    def test_prompt_caching_layout_and_languages(self):
+        notes_a = [{"nid": 1, "text": "Concept A"}]
+        notes_b = [{"nid": 2, "text": "Concept B"}, {"nid": 3, "text": "Concept C"}]
+
+        sys_it_1 = quiz.build_system_prompt("", language="it")
+        sys_it_2 = quiz.build_system_prompt("", language="it")
+        self.assertEqual(sys_it_1, sys_it_2)
+        self.assertIn("Italian", sys_it_1)
+        self.assertNotIn("Concept A", sys_it_1)
+
+        sys_en = quiz.build_system_prompt("", language="en")
+        self.assertIn("English", sys_en)
+        sys_auto = quiz.build_system_prompt("", language="auto")
+        self.assertIn("same language", sys_auto)
+
+        user_prompt = quiz.build_user_prompt(notes_b, 1, 2)
+        self.assertIn("[Note ID: 2]", user_prompt)
+        self.assertIn("[Note ID: 3]", user_prompt)
+        self.assertIn("between 1 and 2", user_prompt)
+        self.assertNotIn("Concept A", user_prompt)
+
+    def test_parse_quizzes_response(self):
+        fenced = """```json
+        {
+          "quizzes": [
+            {
+              "question": "A 60-year-old man presents with edema. Next step?",
+              "options": ["A) Metoprolol", "B) Digoxin", "C) Furosemide", "D) Morphine", "E) Amlodipine"],
+              "correct_index": "C",
+              "explanation": "Furosemide treats acute congestion.",
+              "note_ids": [101, "102"]
+            }
+          ]
+        }
+        ```"""
+        parsed = quiz.parse_quizzes_response(fenced)
+        self.assertEqual(len(parsed), 1)
+        q = parsed[0]
+        self.assertEqual(q["correct_index"], 2)
+        self.assertEqual(q["options"], ["Metoprolol", "Digoxin", "Furosemide", "Morphine", "Amlodipine"])
+        self.assertEqual(q["note_ids"], [101, 102])
+
+    def test_verify_and_repair_note_ids(self):
+        notes = [
+            {"nid": 11, "text": "Asthma is treated with SABA acutely."},
+            {"nid": 22, "text": "ACE inhibitors cause cough via bradykinin."},
+        ]
+        # Case 1: All IDs valid -> repair must NOT be called
+        valid_quizzes = [
+            {"question": "Q1", "options": ["a", "b", "c", "d", "e"], "correct_index": 0, "explanation": "exp", "note_ids": [22]}
+        ]
+        called = []
+        res1, did_rep1 = quiz.verify_and_repair_note_ids(
+            valid_quizzes, notes, repair_caller=lambda s, u: (called.append((s, u)), "{}")[1]
+        )
+        self.assertFalse(did_rep1)
+        self.assertEqual(called, [])
+        self.assertEqual(res1[0]["note_ids"], [22])
+
+        # Case 2: Hallucinated ID 999 -> repair MUST be called with pool and fix to valid ID 11
+        bad_quizzes = [
+            {"question": "Q2", "options": ["a", "b", "c", "d", "e"], "correct_index": 1, "explanation": "exp", "note_ids": [999]}
+        ]
+
+        def fake_repair(sys_msg, user_msg):
+            called.append((sys_msg, user_msg))
+            self.assertIn("Asthma", user_msg)
+            self.assertIn("999", user_msg)
+            return json.dumps({"assignments": [{"index": 0, "note_ids": [11]}]})
+
+        res2, did_rep2 = quiz.verify_and_repair_note_ids(bad_quizzes, notes, repair_caller=fake_repair)
+        self.assertTrue(did_rep2)
+        self.assertEqual(len(called), 1)
+        self.assertEqual(res2[0]["note_ids"], [11])
+
+    def test_quiz_bank_recycling_edit_reset_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bank_path = str(Path(tmp) / "quiz_bank.json")
+            bank = quiz.QuizBank(bank_path)
+            saved = bank.add_items(
+                [
+                    {
+                        "question": "Vignette 1",
+                        "options": ["A1", "B1", "C1", "D1", "E1"],
+                        "correct_index": 1,
+                        "explanation": "Exp 1",
+                        "note_ids": [10],
+                    },
+                    {
+                        "question": "Vignette 2",
+                        "options": ["A2", "B2", "C2", "D2", "E2"],
+                        "correct_index": 3,
+                        "explanation": "Exp 2",
+                        "note_ids": [20],
+                    },
+                ]
+            )
+            self.assertEqual(len(saved), 2)
+            q1_id, q2_id = saved[0]["id"], saved[1]["id"]
+
+            # Pool [10, 30, 40, 50] -> min_total = 2, q1 recycles & covers note 10, uncovered = [30, 40, 50]
+            rec, uncov, lo, hi = bank.plan_quiz_session([10, 30, 40, 50], force_new=False)
+            self.assertEqual([q["id"] for q in rec], [q1_id])
+            self.assertEqual(uncov, [30, 40, 50])
+            self.assertEqual((lo, hi), (1, 3))
+
+            # Pool [10, 20] -> both recycled -> zero uncovered generation needed!
+            rec2, uncov2, lo2, hi2 = bank.plan_quiz_session([10, 20], force_new=False)
+            self.assertEqual({q["id"] for q in rec2}, {q1_id, q2_id})
+            self.assertEqual(uncov2, [])
+            self.assertEqual((lo2, hi2), (0, 0))
+
+            # force_new=True ignores recycled and regenerates for full pool
+            rec3, uncov3, lo3, hi3 = bank.plan_quiz_session([10, 20], force_new=True)
+            self.assertEqual(rec3, [])
+            self.assertEqual(uncov3, [10, 20])
+            self.assertEqual((lo3, hi3), (1, 2))
+
+            # Answer wrong -> no longer recyclable; Reset wrong -> back in recyclable pool!
+            bank.mark_answered(q1_id, False)
+            self.assertEqual(bank.find_recyclable({10}), [])
+            reset_cnt = bank.reset_items(status_filter="wrong")
+            self.assertEqual(reset_cnt, 1)
+            self.assertEqual([q["id"] for q in bank.find_recyclable({10})], [q1_id])
+
+            # Edit & reload persistence check
+            bank.update_item(q2_id, {"question": "Updated Vignette 2", "note_ids": [20, 25]})
+            bank2 = quiz.QuizBank(bank_path)
+            self.assertEqual(bank2.get(q2_id)["question"], "Updated Vignette 2")
+            self.assertEqual(bank2.get(q2_id)["note_ids"], [20, 25])
+
+            # Delete
+            self.assertEqual(bank2.delete_items([q1_id]), 1)
+            self.assertIsNone(bank2.get(q1_id))
+
+    def test_stats_note_ids_and_undo(self):
+        col = DummyCol(
+            rev_map={
+                101: (3, 1, 4000),
+                102: (3, 1, 5000),  # same note as 101 (sibling card)
+                103: (1, 1, 6000),  # different note
+            },
+            card_to_note={101: 9001, 102: 9001, 103: 9002},
+        )
+        st = stats.SessionStats()
+        st.record(col, 101)
+        st.record(col, 102)
+        st.record(col, 103)
+        self.assertEqual(st.note_ids, [9001, 9002])
+
+        # Roundtrip
+        st2 = stats.SessionStats()
+        st2.from_dict(st.to_dict())
+        self.assertEqual(st2.note_ids, [9001, 9002])
+
+        # Undo 103 -> note 9002 removed, 9001 kept
+        st2.undo()
+        self.assertEqual(st2.note_ids, [9001])
+        # Undo 102 (sibling) -> 9001 still kept because 101 remains!
+        st2.undo()
+        self.assertEqual(st2.note_ids, [9001])
+        # Undo 101 -> empty
+        st2.undo()
+        self.assertEqual(st2.note_ids, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

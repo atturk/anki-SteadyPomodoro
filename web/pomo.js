@@ -16,6 +16,8 @@
   var pulseState = null; // { color, target }
   var drag = null;
   var swallowClick = false;
+  var selectedSessions = {};
+  var pendingDeleteQuizId = "";
   var EDGE = 4; // keep the pill at least this far inside the window
   var $ = function (id) { return document.getElementById(id); };
 
@@ -148,6 +150,12 @@
       cls.push("sp-expired");
       cls.push(s.expired_mode === "stopwatch" ? "sp-expired-stopwatch" : "sp-expired-blink");
     }
+    if (s.mode === "focus") {
+      selectedSessions = {};
+      pendingDeleteQuizId = "";
+    }
+    if (s.quiz_enabled) cls.push("sp-quiz-on");
+    if (s.quiz && s.quiz.open) cls.push("sp-quiz-open");
     var pr = s.prayer || {};
     var snd = s.sound || {};
     var phase = s.mode + ":" + s.completed;
@@ -204,9 +212,11 @@
     $("sp-msg-prev").classList.toggle("sp-off", !m.can_prev);
     showStats(s.stats, s.today_log);
     var covered = s.break_screen && s.mode !== "focus" && !(pr && pr.active);
-    root.classList.toggle("sp-has-game", !!s.game_on);
-    if (window.SteadyGames) window.SteadyGames.show(covered && s.game_on && !s.tolerance);
-    $("sp-break-toggle").textContent = s.running ? "Pause break" : "Start break";
+    var quizOpen = !!(s.quiz && s.quiz.open);
+    root.classList.toggle("sp-has-game", !!s.game_on && !quizOpen);
+    if (window.SteadyGames) window.SteadyGames.show(covered && s.game_on && !s.tolerance && !quizOpen);
+    $("sp-break-toggle").title = s.running ? "Pause break" : "Start break";
+    renderQuiz(s.quiz);
     var done = s.completed % s.cycle;
     if (done === 0 && s.completed > 0) done = s.cycle;
     $("sp-break-meta").textContent = s.completed > 0 ? done + " of " + s.cycle + " sessions done" : "";
@@ -286,16 +296,13 @@
     if (!chartBox || !chartHost) return;
 
     chartHost.innerHTML = "";
-    chartHost.classList.remove("sp-hovering");
+    chartHost.classList.remove("sp-hovering", "sp-has-selection");
     var items = Array.isArray(todayLog) ? todayLog : [];
     if (!items.length) {
       chartBox.style.display = "none";
       return;
     }
     chartBox.style.display = "block";
-    if (titleEl) {
-      titleEl.textContent = items.length >= 16 ? "Last 16 sessions" : "Today\u2019s sessions (" + items.length + ")";
-    }
 
     function fmtEntry(e) {
       var s = "#" + e.num + " \u00b7 " + (e.cards || 0) + "c";
@@ -303,8 +310,31 @@
       if (e.ended_at) s += " \u00b7 " + e.ended_at;
       return s;
     }
+    var colEls = [];
+    function refreshChartSelectionUI() {
+      var selNums = getSelectedNums(items);
+      var hasSel = selNums.length > 0;
+      chartHost.classList.toggle("sp-has-selection", hasSel);
+      for (var cIdx = 0; cIdx < colEls.length; cIdx++) {
+        var pair = colEls[cIdx];
+        pair.el.classList.toggle("sp-col-selected", !!selectedSessions[pair.num]);
+      }
+      if (titleEl) {
+        if (hasSel) {
+          titleEl.textContent = "Selected: " + selNums.length + (selNums.length === 1 ? " session" : " sessions");
+        } else {
+          titleEl.textContent = items.length >= 16 ? "Last 16 sessions" : "Today\u2019s sessions (" + items.length + ")";
+        }
+      }
+      if (hoverEl) {
+        if (hasSel) {
+          hoverEl.textContent = selNums.map(function (num) { return "#" + num; }).join(", ");
+        } else {
+          hoverEl.textContent = fmtEntry(items[items.length - 1]);
+        }
+      }
+    }
     var defaultReadout = fmtEntry(items[items.length - 1]);
-    if (hoverEl) hoverEl.textContent = defaultReadout;
 
     var W = 320;
     var H = 84;
@@ -405,8 +435,7 @@
         var by = barBottom - barH;
 
         var colG = svgEl("g", {
-          "class": "sp-chart-col" + (e.break_kind === "long" ? " sp-col-long" : ""),
-          tabindex: "-1"
+          "class": "sp-chart-col" + (e.break_kind === "long" ? " sp-col-long" : "")
         });
         var tipLines = ["#" + e.num + (e.started_at ? " (" + e.started_at + "\u2013" + (e.ended_at || "") + ")" : "") +
           (e.break_kind === "long" ? " \u2022 Long break" : "")];
@@ -466,6 +495,28 @@
           fill: "transparent"
         }));
 
+        colEls.push({ num: e.num, el: colG });
+        colG.addEventListener("mousedown", function (ev) {
+          ev.preventDefault();
+        });
+        colG.addEventListener("click", function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          var key = String(e.num);
+          if (ev.metaKey || ev.ctrlKey) {
+            if (selectedSessions[key]) delete selectedSessions[key];
+            else selectedSessions[key] = true;
+          } else {
+            var keys = Object.keys(selectedSessions);
+            if (keys.length === 1 && selectedSessions[key]) {
+              selectedSessions = {};
+            } else {
+              selectedSessions = {};
+              selectedSessions[key] = true;
+            }
+          }
+          refreshChartSelectionUI();
+        });
         colG.addEventListener("mouseenter", function () {
           chartHost.classList.add("sp-hovering");
           colG.classList.add("sp-col-active");
@@ -474,7 +525,12 @@
         colG.addEventListener("mouseleave", function () {
           chartHost.classList.remove("sp-hovering");
           colG.classList.remove("sp-col-active");
-          if (hoverEl) hoverEl.textContent = defaultReadout;
+          var selNums = getSelectedNums(items);
+          if (hoverEl) {
+            hoverEl.textContent = selNums.length
+              ? selNums.map(function (num) { return "#" + num; }).join(", ")
+              : defaultReadout;
+          }
         });
 
         svg.appendChild(colG);
@@ -489,7 +545,136 @@
       })(items[i], xPos[i]);
     }
 
+    refreshChartSelectionUI();
     chartHost.appendChild(svg);
+  }
+
+  function getSelectedNums(logItems) {
+    var out = [];
+    var items = Array.isArray(logItems) ? logItems : (state && state.today_log ? state.today_log : []);
+    var valid = {};
+    for (var i = 0; i < items.length; i++) valid[String(items[i].num)] = true;
+    Object.keys(selectedSessions).forEach(function (k) {
+      if (selectedSessions[k] && valid[k]) out.push(Number(k));
+    });
+    out.sort(function (a, b) { return a - b; });
+    return out;
+  }
+
+  function renderQuiz(q) {
+    var panel = $("sp-quiz-panel");
+    if (!panel) return;
+    if (!q || !q.open) {
+      pendingDeleteQuizId = "";
+      return;
+    }
+
+    var skel = $("sp-q-skeleton");
+    var errBox = $("sp-q-error");
+    var body = $("sp-q-body");
+    var doneBox = $("sp-q-done");
+    var counter = $("sp-q-counter");
+    var moreBadge = $("sp-q-more-badge");
+    var delBtn = $("sp-q-del");
+    var delConfirm = $("sp-q-del-confirm");
+
+    if (moreBadge) moreBadge.style.display = q.loading_more ? "inline-block" : "none";
+    skel.style.display = "none";
+    errBox.style.display = "none";
+    body.style.display = "none";
+    doneBox.style.display = "none";
+
+    var cur = q.current;
+    if (!cur || pendingDeleteQuizId !== cur.id) {
+      pendingDeleteQuizId = "";
+    }
+    if (delBtn) delBtn.style.display = (cur && !q.loading && !q.completed) ? "inline-flex" : "none";
+    if (delConfirm) delConfirm.style.display = (pendingDeleteQuizId && cur && pendingDeleteQuizId === cur.id) ? "flex" : "none";
+
+    if (q.loading) {
+      counter.textContent = "Generating Qbank quiz\u2026";
+      skel.style.display = "block";
+      return;
+    }
+    if (q.completed) {
+      counter.textContent = "Complete \u00b7 " + q.correct_count + "/" + q.total;
+      var pct = q.total > 0 ? Math.round((100 * q.correct_count) / q.total) : 0;
+      $("sp-q-done-score").textContent =
+        "You answered " + q.correct_count + " of " + q.total + " correctly (" + pct + "%). " +
+        "Your break timer has resumed.";
+      doneBox.style.display = "block";
+      return;
+    }
+    if (q.error && !cur) {
+      counter.textContent = "Quiz";
+      errBox.textContent = q.error;
+      errBox.style.display = "block";
+      return;
+    }
+    if (!cur) return;
+
+    counter.textContent = "Question " + (q.index + 1) + " of " + q.total +
+      (q.answered_count ? " \u00b7 Score " + q.correct_count + "/" + q.answered_count : "");
+    $("sp-q-stem").textContent = cur.question || "";
+
+    var optHost = $("sp-q-options");
+    optHost.innerHTML = "";
+    var opts = Array.isArray(cur.options) ? cur.options : [];
+    var answered = cur.chosen != null;
+    for (var idx = 0; idx < opts.length; idx++) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "sp-q-opt";
+      btn.dataset.local = "quizopt";
+      btn.dataset.quizId = cur.id;
+      btn.dataset.optIdx = String(idx);
+      if (answered) {
+        btn.classList.add("sp-q-locked");
+        if (idx === cur.correct_index) btn.classList.add("sp-q-correct");
+        else if (idx === cur.chosen) btn.classList.add("sp-q-wrong");
+        else btn.classList.add("sp-q-dim");
+      }
+      var letter = document.createElement("span");
+      letter.className = "sp-q-letter";
+      letter.textContent = String.fromCharCode(65 + idx);
+      var txt = document.createElement("span");
+      txt.textContent = opts[idx];
+      btn.appendChild(letter);
+      btn.appendChild(txt);
+      optHost.appendChild(btn);
+    }
+
+    var fbBox = $("sp-q-feedback");
+    if (answered) {
+      fbBox.style.display = "block";
+      var isOk = cur.chosen === cur.correct_index;
+      var verdictEl = $("sp-q-verdict");
+      verdictEl.textContent = isOk ? "Correct" : "Incorrect";
+      verdictEl.className = isOk ? "sp-v-ok" : "sp-v-bad";
+      $("sp-q-explanation").textContent = cur.explanation || "";
+
+      var notesHost = $("sp-q-notes");
+      notesHost.innerHTML = "";
+      var nids = Array.isArray(cur.note_ids) ? cur.note_ids : [];
+      for (var ni = 0; ni < nids.length; ni++) {
+        var pill = document.createElement("span");
+        pill.className = "sp-q-note-pill";
+        pill.setAttribute("role", "button");
+        pill.dataset.local = "quiznote";
+        pill.dataset.nid = String(nids[ni]);
+        pill.textContent = "Note #" + (ni + 1);
+        pill.title = "Open linked flashcard in Anki Browser";
+        notesHost.appendChild(pill);
+      }
+    } else {
+      fbBox.style.display = "none";
+    }
+
+    var prevBtn = $("sp-q-prev");
+    var nextBtn = $("sp-q-next");
+    if (prevBtn) prevBtn.classList.toggle("sp-off", q.index <= 0);
+    if (nextBtn) nextBtn.textContent = (q.index + 1 >= q.total) ? "Finish" : "Next";
+    body.style.display = "block";
   }
 
   function sync(s) {
@@ -609,21 +794,61 @@
 
     // Keep keyboard focus on the card so space and 1–4 keep working.
     root.addEventListener("mousedown", function (e) {
-      if (e.target.closest("[data-cmd]") || e.target.closest("#sp-pill")) e.preventDefault();
+      if (e.target.closest("[data-cmd]") || e.target.closest("[data-local]") || e.target.closest("#sp-pill")) {
+        e.preventDefault();
+      }
     });
     root.addEventListener("click", function (e) {
       if (swallowClick) { swallowClick = false; e.preventDefault(); e.stopPropagation(); return; }
+      var localEl = e.target.closest("[data-local]");
+      if (localEl) {
+        var act = localEl.dataset.local;
+        e.preventDefault();
+        e.stopPropagation();
+        if (act === "mute") {
+          muted = !muted;
+          applyLook();
+        } else if (act === "quizstart") {
+          var selNums = getSelectedNums();
+          send(selNums.length ? ("quizstart:" + selNums.join(",")) : "quizstart");
+        } else if (act === "quizopt") {
+          if (localEl.classList.contains("sp-q-locked")) return;
+          send("quizanswer:" + localEl.dataset.quizId + ":" + localEl.dataset.optIdx);
+        } else if (act === "quiznote") {
+          send("quiznote:" + localEl.dataset.nid);
+        } else if (act === "quizdelask") {
+          if (state && state.quiz && state.quiz.current) {
+            pendingDeleteQuizId = state.quiz.current.id;
+            renderQuiz(state.quiz);
+          }
+        } else if (act === "quizdelcancel") {
+          pendingDeleteQuizId = "";
+          if (state && state.quiz) renderQuiz(state.quiz);
+        } else if (act === "quizdelconfirm") {
+          if (pendingDeleteQuizId) {
+            var qid = pendingDeleteQuizId;
+            pendingDeleteQuizId = "";
+            send("quizdelete:" + qid);
+          }
+        }
+        return;
+      }
       if (state && state.expired && state.mode !== "focus" && e.target.closest("#sp-break")) {
+        var quizOpen = !!(state.quiz && state.quiz.open);
+        if (quizOpen || e.target.closest("#sp-quiz-panel") || e.target.closest("#sp-st-chart-box") ||
+            e.target.closest("#sp-msg-nav") || e.target.closest("#sp-break-quiz")) {
+          // Do not dismiss expired break when interacting with Quiz or chart selection.
+          var cmdInExpired = e.target.closest("[data-cmd]");
+          if (cmdInExpired && cmdInExpired.dataset.cmd !== "toggle" && cmdInExpired.dataset.cmd !== "skip") {
+            e.preventDefault();
+            e.stopPropagation();
+            send(cmdInExpired.dataset.cmd);
+          }
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         send("dismissbreak");
-        return;
-      }
-      if (e.target.closest("[data-local=mute]")) {
-        e.preventDefault();
-        e.stopPropagation();
-        muted = !muted;
-        applyLook();
         return;
       }
       var el = e.target.closest("[data-cmd]");

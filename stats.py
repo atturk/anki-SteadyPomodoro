@@ -34,7 +34,8 @@ class SessionStats:
         self.reviews_passed = 0
         self.ms = 0
         self.review_log: list = []  # (ease, ms) for each review card, in order, for the focus coach
-        self._history: list = []    # (ease, kind, ms, is_new) for each recorded answer, for undo
+        self._history: list = []    # (ease, kind, ms, is_new[, nid]) for each recorded answer, for undo
+        self.note_ids: list[int] = []
         self.started_at: float | None = None
 
     def to_dict(self) -> dict:
@@ -46,6 +47,7 @@ class SessionStats:
             "ms": int(self.ms),
             "review_log": [list(x) for x in self.review_log],
             "history": [list(x) for x in self._history],
+            "note_ids": list(self.note_ids),
             "started_at": self.started_at,
         }
 
@@ -65,7 +67,20 @@ class SessionStats:
             self.review_log = [tuple(x) for x in rlog if isinstance(x, (list, tuple)) and len(x) == 2]
         hist = data.get("history")
         if isinstance(hist, list):
-            self._history = [tuple(x) for x in hist if isinstance(x, (list, tuple)) and len(x) == 4]
+            self._history = [
+                tuple(x) for x in hist if isinstance(x, (list, tuple)) and len(x) in (4, 5)
+            ]
+        nids = data.get("note_ids")
+        if isinstance(nids, list):
+            seen: set[int] = set()
+            for x in nids:
+                try:
+                    v = int(x)
+                    if v not in seen:
+                        seen.add(v)
+                        self.note_ids.append(v)
+                except (TypeError, ValueError):
+                    pass
         try:
             sa = data.get("started_at")
             self.started_at = float(sa) if sa is not None else None
@@ -107,12 +122,22 @@ class SessionStats:
             self.reviews += 1
             if ease > 1:
                 self.reviews_passed += 1
-        self._history.append((ease, kind, ms_val, is_new))
+        nid = None
+        try:
+            raw_nid = col.db.scalar("select nid from cards where id = ?", card_id)
+            if raw_nid is not None:
+                nid = int(raw_nid)
+                if nid not in self.note_ids:
+                    self.note_ids.append(nid)
+        except Exception:
+            pass
+        self._history.append((ease, kind, ms_val, is_new, nid))
 
     def undo(self) -> None:
         if not self._history:
             return
-        ease, kind, ms_val, is_new = self._history.pop()
+        entry = self._history.pop()
+        ease, kind, ms_val, is_new = entry[:4]
         self.buttons[ease - 1] = max(0, self.buttons[ease - 1] - 1)
         self.ms = max(0, self.ms - ms_val)
         if is_new:
@@ -123,6 +148,17 @@ class SessionStats:
             self.reviews = max(0, self.reviews - 1)
             if ease > 1:
                 self.reviews_passed = max(0, self.reviews_passed - 1)
+        # Rebuild unique note_ids from remaining history (if entries track nid)
+        rebuilt: list[int] = []
+        seen: set[int] = set()
+        for h in self._history:
+            if len(h) >= 5 and h[4] is not None:
+                v = int(h[4])
+                if v not in seen:
+                    seen.add(v)
+                    rebuilt.append(v)
+        if rebuilt or all(len(h) >= 5 for h in self._history):
+            self.note_ids = rebuilt
 
     def payload(self, col, focus_seconds: float, card_mode: bool = False, card_target: int = 20) -> dict:
         cards = sum(self.buttons)

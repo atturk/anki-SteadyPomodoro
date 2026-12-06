@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -61,6 +62,7 @@ from aqt.utils import showInfo, tooltip
 from . import coach
 from . import messages
 from . import prayer_times as pt
+from . import quiz
 from . import stats
 from . import telegram_bot as tg
 
@@ -148,6 +150,17 @@ DEFAULTS = {
     "telegram_heads_up_message": "Heads up: your break ends in {seconds_left}s!",
     "telegram_nag_minutes": 0,
     "telegram_nag_message": "Still away? Your break ended {nag_minutes} min ago — come back to Anki!",
+    # Qbank-style break Quiz mode (opt-in, off by default).
+    "quiz_enabled": False,
+    "quiz_language": "it",
+    "quiz_prompt": "",
+    "quiz_filter_scope": "all",
+    "quiz_filter_query": "",
+    "quiz_llm_preset": "openrouter",
+    "quiz_llm_base_url": "https://openrouter.ai/api/v1",
+    "quiz_llm_api_key": "",
+    "quiz_llm_model": "google/gemini-2.5-flash",
+    "quiz_llm_structured_output": False,
 }
 
 SOUNDS = [
@@ -229,6 +242,7 @@ WORDS = _read("words.txt").strip()  # Daily word dictionary, 5-letter words run 
 GAME_FILE = os.path.join(HERE, "user_files", "games.json")
 COACH_FILE = os.path.join(HERE, "user_files", "focus_history.json")
 STATE_FILE = os.path.join(HERE, "user_files", "session_state.json")
+QUIZ_BANK_FILE = os.path.join(HERE, "user_files", "quiz_bank.json")
 
 
 def _study_day_key() -> str:
@@ -544,6 +558,20 @@ class Pomodoro:
         self._loaded_day: str = ""
         self._focus_started_at: float = time.time()
 
+        # Break Qbank quiz state & persistent registry
+        self.quiz_bank = quiz.QuizBank(QUIZ_BANK_FILE)
+        self.quiz_open = False
+        self.quiz_loading = False
+        self.quiz_loading_more = False
+        self.quiz_error = ""
+        self.quiz_items: list[dict] = []
+        self.quiz_index = 0
+        self.quiz_answers: dict[str, int] = {}
+        self.quiz_completed = False
+        self.quiz_gen_id = 0
+        self._quiz_paused_timer = False
+        self._quiz_last_session_nums: list[int] | None = None
+
         self.ticker = QTimer(mw)
         self.ticker.setInterval(500)
         self.ticker.timeout.connect(self._tick)
@@ -820,11 +848,315 @@ class Pomodoro:
             return True
         return False
 
+    def _reset_quiz_state(self) -> None:
+        self.quiz_gen_id += 1
+        self.quiz_open = False
+        self.quiz_loading = False
+        self.quiz_loading_more = False
+        self.quiz_error = ""
+        self.quiz_items = []
+        self.quiz_index = 0
+        self.quiz_answers = {}
+        self.quiz_completed = False
+        self._quiz_paused_timer = False
+        self._quiz_last_session_nums = None
+
+    def _pause_for_quiz(self) -> None:
+        if self.mode == FOCUS or self.break_expired:
+            return
+        if self.tolerance_active:
+            was_auto = bool(self._tolerance_auto_start)
+            self._end_tolerance_early()
+            if conf().get("auto_sync_on_break"):
+                QTimer.singleShot(50, _sync_ankiweb_only)
+            if self.running:
+                self.pause(by_user=False)
+                self._quiz_paused_timer = True
+            else:
+                self._quiz_paused_timer = was_auto
+        elif self.running:
+            self.pause(by_user=False)
+            self._quiz_paused_timer = True
+
+    def _resume_from_quiz(self) -> None:
+        should_resume = self._quiz_paused_timer
+        self._quiz_paused_timer = False
+        if should_resume and self.mode != FOCUS and not self.break_expired and not self.running:
+            self.start(by_user=False)
+
+    def _collect_quiz_note_ids(self, session_nums: list[int] | None) -> list[int]:
+        raw_ids: list[int] = []
+        seen: set[int] = set()
+        if session_nums:
+            wanted = set(int(x) for x in session_nums)
+            for entry in self.today_log:
+                if int(entry.get("num") or 0) in wanted:
+                    for nid in entry.get("note_ids") or []:
+                        v = int(nid)
+                        if v not in seen:
+                            seen.add(v)
+                            raw_ids.append(v)
+        elif self.today_log:
+            for nid in self.today_log[-1].get("note_ids") or []:
+                v = int(nid)
+                if v not in seen:
+                    seen.add(v)
+                    raw_ids.append(v)
+        if not raw_ids and not session_nums:
+            for nid in self.session.note_ids:
+                v = int(nid)
+                if v not in seen:
+                    seen.add(v)
+                    raw_ids.append(v)
+        return raw_ids
+
+    def start_quiz(self, session_nums: list[int] | None = None, force_new: bool = False) -> None:
+        c = conf()
+        if not c.get("quiz_enabled") or self.mode == FOCUS or _praying() or not c.get("break_screen"):
+            return
+        if force_new and session_nums is None:
+            session_nums = self._quiz_last_session_nums
+        else:
+            self._quiz_last_session_nums = list(session_nums) if session_nums else None
+
+        self._pause_for_quiz()
+        pool_nids = self._collect_quiz_note_ids(session_nums)
+
+        scope = c.get("quiz_filter_scope") or "all"
+        query = (c.get("quiz_filter_query") or "").strip()
+        if scope == "query" and query and getattr(mw, "col", None) is not None:
+            try:
+                allowed = {int(nid) for nid in mw.col.find_notes(query)}
+                pool_nids = [nid for nid in pool_nids if nid in allowed]
+            except Exception as err:
+                self.quiz_open = True
+                self.quiz_loading = False
+                self.quiz_loading_more = False
+                self.quiz_items = []
+                self.quiz_completed = False
+                self.quiz_error = f"Invalid filter query: {err}"
+                self.push()
+                return
+
+        if not pool_nids:
+            self.quiz_open = True
+            self.quiz_loading = False
+            self.quiz_loading_more = False
+            self.quiz_items = []
+            self.quiz_index = 0
+            self.quiz_answers = {}
+            self.quiz_completed = False
+            self.quiz_error = "No flashcards from the selected session(s) match your Quiz filter."
+            self.push()
+            return
+
+        recycled, uncovered_nids, need_min, need_max = self.quiz_bank.plan_quiz_session(
+            pool_nids, force_new=force_new
+        )
+        uncovered_notes: list[dict] = []
+        if uncovered_nids and getattr(mw, "col", None) is not None:
+            for nid in uncovered_nids:
+                try:
+                    note = mw.col.get_note(nid)
+                    payload = quiz.extract_note_payload(note)
+                    if payload:
+                        uncovered_notes.append(payload)
+                except Exception:
+                    continue
+
+        self.quiz_gen_id += 1
+        gen_id = self.quiz_gen_id
+        self.quiz_open = True
+        self.quiz_error = ""
+        self.quiz_items = recycled
+        self.quiz_index = 0
+        self.quiz_answers = {}
+        self.quiz_completed = False
+
+        if not uncovered_notes or need_max <= 0:
+            self.quiz_loading = False
+            self.quiz_loading_more = False
+            if not self.quiz_items:
+                self.quiz_error = "Could not extract note content for quiz generation."
+            self.push()
+            return
+
+        adj_min = min(need_min, len(uncovered_notes))
+        adj_max = min(need_max, len(uncovered_notes))
+        self.quiz_loading = len(recycled) == 0
+        self.quiz_loading_more = len(recycled) > 0
+        self.push()
+
+        preset = str(c.get("quiz_llm_preset") or "openrouter")
+        base_url = str(c.get("quiz_llm_base_url") or "")
+        api_key = str(c.get("quiz_llm_api_key") or "")
+        model = str(c.get("quiz_llm_model") or "")
+        base_prompt = str(c.get("quiz_prompt") or "")
+        language = str(c.get("quiz_language") or "it")
+        structured = bool(c.get("quiz_llm_structured_output"))
+
+        def worker() -> None:
+            generated: list[dict] = []
+            err_msg = ""
+            try:
+                generated = quiz.generate_quizzes_for_notes(
+                    uncovered_notes,
+                    adj_min,
+                    adj_max,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    base_prompt=base_prompt,
+                    language=language,
+                    preset=preset,
+                    structured_output=structured,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+
+            def finish() -> None:
+                self._on_quiz_generated(gen_id, generated, err_msg)
+
+            QTimer.singleShot(0, finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_quiz_generated(self, gen_id: int, generated: list[dict], err_msg: str) -> None:
+        saved = self.quiz_bank.add_items(generated) if generated else []
+        if gen_id != self.quiz_gen_id:
+            return
+        self.quiz_loading = False
+        self.quiz_loading_more = False
+        if err_msg:
+            if not self.quiz_items:
+                self.quiz_error = err_msg
+            else:
+                tooltip(f"Could not generate additional quizzes: {err_msg}", period=2800)
+        elif saved:
+            self.quiz_items.extend(saved)
+        elif not self.quiz_items:
+            self.quiz_error = "No quizzes were returned by the model."
+        self.push()
+
+    def answer_quiz(self, quiz_id: str, opt_idx: int) -> None:
+        if not self.quiz_open:
+            return
+        for item in self.quiz_items:
+            if item["id"] == quiz_id:
+                if quiz_id in self.quiz_answers:
+                    return
+                idx = max(0, min(len(item["options"]) - 1, int(opt_idx)))
+                self.quiz_answers[quiz_id] = idx
+                is_correct = idx == int(item["correct_index"])
+                item["status"] = "correct" if is_correct else "wrong"
+                self.quiz_bank.mark_answered(quiz_id, is_correct)
+                self.push()
+                return
+
+    def next_quiz(self) -> None:
+        if not self.quiz_open or not self.quiz_items:
+            return
+        if self.quiz_index + 1 < len(self.quiz_items):
+            self.quiz_index += 1
+        else:
+            self.quiz_completed = True
+            self._resume_from_quiz()
+        self.push()
+
+    def prev_quiz(self) -> None:
+        if not self.quiz_open:
+            return
+        if self.quiz_completed:
+            self.quiz_completed = False
+            self.quiz_index = max(0, len(self.quiz_items) - 1)
+            self.push()
+            return
+        if self.quiz_index > 0:
+            self.quiz_index -= 1
+            self.push()
+
+    def delete_quiz(self, quiz_id: str) -> None:
+        if not self.quiz_open:
+            return
+        self.quiz_bank.delete_items([quiz_id])
+        self.quiz_items = [q for q in self.quiz_items if q["id"] != quiz_id]
+        self.quiz_answers.pop(quiz_id, None)
+        if not self.quiz_items:
+            if self.quiz_loading or self.quiz_loading_more:
+                self.quiz_index = 0
+            else:
+                self.quiz_error = "All questions in this set were removed. Click Regenerate for new ones."
+        elif self.quiz_index >= len(self.quiz_items):
+            self.quiz_completed = True
+            self.quiz_index = max(0, len(self.quiz_items) - 1)
+            self._resume_from_quiz()
+        self.push()
+
+    def close_quiz(self) -> None:
+        if not self.quiz_open:
+            return
+        self.quiz_gen_id += 1
+        self.quiz_open = False
+        self.quiz_loading = False
+        self.quiz_loading_more = False
+        self._resume_from_quiz()
+        self.push()
+
+    def open_quiz_note(self, nid: int) -> None:
+        try:
+            import aqt
+
+            browser = aqt.dialogs.open("Browser", mw)
+            if browser is not None and hasattr(browser, "search_for"):
+                browser.search_for(f"nid:{int(nid)}")
+                browser.activateWindow()
+                browser.raise_()
+        except Exception:
+            tooltip(f"Could not open note {nid}", period=2000)
+
+    def _quiz_payload(self) -> dict | None:
+        if not self.quiz_open:
+            return None
+        idx = max(0, min(self.quiz_index, max(0, len(self.quiz_items) - 1)))
+        cur = self.quiz_items[idx] if self.quiz_items else None
+        answered_count = sum(1 for q in self.quiz_items if q["id"] in self.quiz_answers)
+        correct_count = sum(
+            1
+            for q in self.quiz_items
+            if q["id"] in self.quiz_answers
+            and self.quiz_answers[q["id"]] == int(q["correct_index"])
+        )
+        cur_payload = None
+        if cur is not None:
+            chosen = self.quiz_answers.get(cur["id"])
+            cur_payload = {
+                "id": cur["id"],
+                "question": cur["question"],
+                "options": cur["options"],
+                "correct_index": int(cur["correct_index"]),
+                "chosen": chosen,
+                "explanation": cur["explanation"] if chosen is not None else "",
+                "note_ids": cur["note_ids"] if chosen is not None else [],
+            }
+        return {
+            "open": True,
+            "loading": self.quiz_loading,
+            "loading_more": self.quiz_loading_more,
+            "error": self.quiz_error,
+            "index": idx,
+            "total": len(self.quiz_items),
+            "answered_count": answered_count,
+            "correct_count": correct_count,
+            "completed": self.quiz_completed,
+            "current": cur_payload,
+        }
+
     def restart_phase(self) -> None:
         if self._blocked():
             return
         self._pending_natural_break = False
         self._end_tolerance_early()
+        self._reset_quiz_state()
         self.break_expired = False
         self.expired_at = 0.0
         self.cancel_post_break_telegram()
@@ -901,6 +1233,7 @@ class Pomodoro:
         self.tolerance_timer.stop()
         self.tolerance_active = False
         self._undo_in_flight = False
+        self._reset_quiz_state()
         self.break_expired = False
         self.expired_at = 0.0
         self.running = False
@@ -940,6 +1273,7 @@ class Pomodoro:
         self.break_expired = False
         self.expired_at = 0.0
         self._end_tolerance_early()
+        self._reset_quiz_state()
         self.cancel_post_break_telegram()
 
         c = conf()
@@ -1051,6 +1385,7 @@ class Pomodoro:
         self._pending_natural_break = False
         self._ensure_same_day()
         self._end_tolerance_early()
+        self._reset_quiz_state()
         self.break_expired = False
         self.expired_at = 0.0
         self.cancel_post_break_telegram()
@@ -1098,6 +1433,7 @@ class Pomodoro:
                         "good": self.session.buttons[2],
                         "easy": self.session.buttons[3],
                         "new": self.session.new,
+                        "note_ids": list(self.session.note_ids),
                         "break_kind": nxt,
                     }
                 )
@@ -1326,6 +1662,8 @@ class Pomodoro:
             if self.mode != FOCUS and c["break_stats"] and getattr(mw, "col", None)
             else None,
             "today_log": self.today_log[-16:] if self.mode != FOCUS else [],
+            "quiz_enabled": bool(c.get("quiz_enabled")) and bool(c.get("break_screen")),
+            "quiz": self._quiz_payload() if self.mode != FOCUS else None,
             "game_on": bool(c["break_games"]) and bool(c["break_screen"]),
             "night": night_mode(),
             "locked": self.mode == FOCUS and self.running and not c["allow_pause"] and not card_mode,
@@ -1694,6 +2032,34 @@ def on_js_message(handled, message: str, context):
     if cmd == "move" and len(parts) == 6:
         save_dragged_position(*parts[2:6])
         return (True, None)
+    if cmd == "quizstart":
+        nums = None
+        if len(parts) > 2 and parts[2].strip():
+            nums = [int(x) for x in parts[2].split(",") if x.strip().isdigit()]
+        QTimer.singleShot(0, lambda s_nums=nums: pomo.start_quiz(session_nums=s_nums, force_new=False))
+        return (True, None)
+    if cmd == "quizregen":
+        QTimer.singleShot(0, lambda: pomo.start_quiz(session_nums=None, force_new=True))
+        return (True, None)
+    if cmd == "quizanswer" and len(parts) >= 4:
+        qid = parts[2]
+        try:
+            opt_idx = int(parts[3])
+        except ValueError:
+            return (True, None)
+        QTimer.singleShot(0, lambda q=qid, i=opt_idx: pomo.answer_quiz(q, i))
+        return (True, None)
+    if cmd == "quizdelete" and len(parts) >= 3:
+        qid = parts[2]
+        QTimer.singleShot(0, lambda q=qid: pomo.delete_quiz(q))
+        return (True, None)
+    if cmd == "quiznote" and len(parts) >= 3:
+        try:
+            nid = int(parts[2])
+        except ValueError:
+            return (True, None)
+        QTimer.singleShot(0, lambda n=nid: pomo.open_quiz_note(n))
+        return (True, None)
     actions = {
         "toggle": pomo.toggle,
         "reset": pomo.restart_phase,
@@ -1707,6 +2073,9 @@ def on_js_message(handled, message: str, context):
         "msgprev": pomo.prev_message,
         "undo": _trigger_tolerance_undo,
         "dismissbreak": pomo.dismiss_expired_break,
+        "quizclose": pomo.close_quiz,
+        "quiznext": pomo.next_quiz,
+        "quizprev": pomo.prev_quiz,
     }
     fn = actions.get(cmd)
     if fn:
@@ -1759,6 +2128,9 @@ def _update_menubar_counter(c: dict) -> None:
         log_act = QAction("Today's session log…", mw)
         log_act.triggered.connect(lambda _checked=False: open_settings(tab=LOG_TAB_INDEX))
         _menubar_counter_menu.addAction(log_act)
+        quiz_bank_act = QAction("Quiz bank…", mw)
+        quiz_bank_act.triggered.connect(lambda _checked=False: open_quiz_bank())
+        _menubar_counter_menu.addAction(quiz_bank_act)
         settings_act = QAction("Settings…", mw)
         settings_act.triggered.connect(lambda _checked=False: open_settings())
         _menubar_counter_menu.addAction(settings_act)
@@ -1827,6 +2199,10 @@ def setup_menu() -> None:
     session_log = QAction("Today's session log…", mw)
     session_log.triggered.connect(lambda _checked=False: open_settings(tab=LOG_TAB_INDEX))
     menu.addAction(session_log)
+
+    quiz_bank_act = QAction("Quiz bank…", mw)
+    quiz_bank_act.triggered.connect(lambda _checked=False: open_quiz_bank())
+    menu.addAction(quiz_bank_act)
 
     settings = QAction("Settings…", mw)
     settings.triggered.connect(lambda _checked=False: open_settings())
@@ -2187,15 +2563,300 @@ class TelegramBotDialog(QDialog):
         )
 
 
-LOG_TAB_INDEX = 7
+QUIZ_TAB_INDEX = 4
+LOG_TAB_INDEX = 8
+
+
+class QuizEditDialog(QDialog):
+    """Modal editor for modifying a single saved quiz item."""
+
+    def __init__(self, item: dict, parent=None) -> None:
+        super().__init__(parent or mw)
+        self.setWindowTitle("Edit quiz")
+        self.setMinimumWidth(520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        form.setVerticalSpacing(8)
+        lay.addLayout(form)
+
+        self.q_edit = _CompactTextEdit(item.get("question") or "", height=88)
+        form.addRow("Question", self.q_edit)
+
+        opts = list(item.get("options") or [])
+        while len(opts) < 5:
+            opts.append("")
+        self.opt_edits: list[QLineEdit] = []
+        for idx in range(5):
+            letter = chr(ord("A") + idx)
+            ed = QLineEdit(opts[idx])
+            self.opt_edits.append(ed)
+            form.addRow(f"Option {letter}", ed)
+
+        self.correct_combo = QComboBox()
+        for idx in range(5):
+            letter = chr(ord("A") + idx)
+            self.correct_combo.addItem(letter, idx)
+        self.correct_combo.setCurrentIndex(max(0, min(4, int(item.get("correct_index") or 0))))
+        form.addRow("Correct answer", self.correct_combo)
+
+        self.exp_edit = _CompactTextEdit(item.get("explanation") or "", height=88)
+        form.addRow("Explanation", self.exp_edit)
+
+        nids_str = ", ".join(str(n) for n in (item.get("note_ids") or []))
+        self.nids_edit = QLineEdit(nids_str)
+        self.nids_edit.setPlaceholderText("Comma-separated Anki Note IDs")
+        form.addRow("Note IDs", self.nids_edit)
+
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def values(self) -> dict:
+        nids: list[int] = []
+        for part in self.nids_edit.text().split(","):
+            s = part.strip()
+            if s.isdigit():
+                v = int(s)
+                if v not in nids:
+                    nids.append(v)
+        return {
+            "question": self.q_edit.toPlainText().strip(),
+            "options": [e.text().strip() for e in self.opt_edits],
+            "correct_index": int(self.correct_combo.currentData() or 0),
+            "explanation": self.exp_edit.toPlainText().strip(),
+            "note_ids": nids,
+        }
+
+
+class QuizBankDialog(QDialog):
+    """Manage saved quizzes: filter by status/search, edit, reset to unanswered, or delete."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent or mw)
+        self.setWindowTitle("Steady Pomodoro — Quiz Bank")
+        self.setMinimumSize(660, 480)
+        self.resize(720, 540)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(10)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        self.status_combo = QComboBox()
+        for label, val in (
+            ("All statuses", "all"),
+            ("Unanswered", "unanswered"),
+            ("Wrong", "wrong"),
+            ("Correct", "correct"),
+        ):
+            self.status_combo.addItem(label, val)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Search question, explanation, or Note ID…")
+        filter_row.addWidget(self.status_combo)
+        filter_row.addWidget(self.search_edit, 1)
+        outer.addLayout(filter_row)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Status", "Question", "Notes", "Created"])
+        self.table.setAlternatingRowColors(True)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setShowGrid(False)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setStretchLastSection(False)
+        self.table.itemDoubleClicked.connect(lambda _item: self._edit_selected())
+        self.table.itemSelectionChanged.connect(self._sync_buttons)
+        outer.addWidget(self.table, 1)
+
+        self.summary_label = _note_label()
+        outer.addWidget(self.summary_label)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.edit_btn = QPushButton("Edit…")
+        self.reset_sel_btn = QPushButton("Reset selected")
+        self.reset_flt_btn = QPushButton("Reset filtered…")
+        self.del_sel_btn = QPushButton("Delete selected…")
+        self.clear_flt_btn = QPushButton("Clear filtered…")
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+
+        self.edit_btn.clicked.connect(self._edit_selected)
+        self.reset_sel_btn.clicked.connect(self._reset_selected)
+        self.reset_flt_btn.clicked.connect(self._reset_filtered)
+        self.del_sel_btn.clicked.connect(self._delete_selected)
+        self.clear_flt_btn.clicked.connect(self._clear_filtered)
+
+        for b in (
+            self.edit_btn,
+            self.reset_sel_btn,
+            self.reset_flt_btn,
+            self.del_sel_btn,
+            self.clear_flt_btn,
+        ):
+            btn_row.addWidget(b)
+        btn_row.addStretch(1)
+        btn_row.addWidget(close_btn)
+        outer.addLayout(btn_row)
+
+        self.status_combo.currentIndexChanged.connect(self.refresh)
+        self.search_edit.textChanged.connect(self.refresh)
+        self._visible_items: list[dict] = []
+        self.refresh()
+
+    def _filtered(self) -> list[dict]:
+        status = self.status_combo.currentData() or "all"
+        q = self.search_edit.text().strip().lower()
+        out = []
+        for item in pomo.quiz_bank.all_items():
+            if status != "all" and item.get("status") != status:
+                continue
+            if q:
+                hay = " ".join(
+                    [
+                        item.get("question") or "",
+                        item.get("explanation") or "",
+                        " ".join(str(n) for n in (item.get("note_ids") or [])),
+                    ]
+                ).lower()
+                if q not in hay:
+                    continue
+            out.append(item)
+        out.reverse()
+        return out
+
+    def refresh(self) -> None:
+        all_items = pomo.quiz_bank.all_items()
+        self._visible_items = self._filtered()
+        self.table.setRowCount(len(self._visible_items))
+        status_map = {"unanswered": "Pending", "correct": "Correct", "wrong": "Wrong"}
+
+        for row, item in enumerate(self._visible_items):
+            st_txt = status_map.get(item.get("status") or "unanswered", "Pending")
+            q_txt = (item.get("question") or "").replace("\n", " ")
+            if len(q_txt) > 110:
+                q_txt = q_txt[:109].rstrip() + "…"
+            nids_txt = str(len(item.get("note_ids") or []))
+            created = str(item.get("created_at") or "")
+            for col, txt in enumerate((st_txt, q_txt, nids_txt, created)):
+                cell = QTableWidgetItem(txt)
+                if col in (0, 2, 3):
+                    cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.table.setItem(row, col, cell)
+
+        unans = sum(1 for x in all_items if x.get("status") == "unanswered")
+        wrong = sum(1 for x in all_items if x.get("status") == "wrong")
+        self.summary_label.setText(
+            f"Showing {len(self._visible_items)} of {len(all_items)} quizzes "
+            f"({unans} unanswered · {wrong} wrong)."
+        )
+        self._sync_buttons()
+
+    def _selected_ids(self) -> list[str]:
+        rows = (
+            {idx.row() for idx in self.table.selectionModel().selectedRows()}
+            if self.table.selectionModel()
+            else set()
+        )
+        return [
+            self._visible_items[r]["id"]
+            for r in sorted(rows)
+            if 0 <= r < len(self._visible_items)
+        ]
+
+    def _sync_buttons(self) -> None:
+        sel = self._selected_ids()
+        has_sel = len(sel) > 0
+        has_vis = len(self._visible_items) > 0
+        self.edit_btn.setEnabled(len(sel) == 1)
+        self.reset_sel_btn.setEnabled(has_sel)
+        self.del_sel_btn.setEnabled(has_sel)
+        self.reset_flt_btn.setEnabled(has_vis)
+        self.clear_flt_btn.setEnabled(has_vis)
+
+    def _edit_selected(self) -> None:
+        sel = self._selected_ids()
+        if len(sel) != 1:
+            return
+        item = pomo.quiz_bank.get(sel[0])
+        if not item:
+            return
+        dlg = QuizEditDialog(item, parent=self)
+        if dlg.exec():
+            pomo.quiz_bank.update_item(sel[0], dlg.values())
+            self.refresh()
+
+    def _reset_selected(self) -> None:
+        sel = self._selected_ids()
+        if not sel:
+            return
+        pomo.quiz_bank.reset_items(quiz_ids=sel)
+        self.refresh()
+
+    def _reset_filtered(self) -> None:
+        ids = [x["id"] for x in self._visible_items]
+        if not ids:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Reset filtered quizzes",
+            f"Reset {len(ids)} filtered quiz(zes) back to Unanswered so they can recycle in upcoming breaks?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            pomo.quiz_bank.reset_items(quiz_ids=ids)
+            self.refresh()
+
+    def _delete_selected(self) -> None:
+        sel = self._selected_ids()
+        if not sel:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Delete quizzes",
+            f"Permanently delete {len(sel)} selected quiz(zes)?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            pomo.quiz_bank.delete_items(sel)
+            self.refresh()
+
+    def _clear_filtered(self) -> None:
+        ids = [x["id"] for x in self._visible_items]
+        if not ids:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Delete filtered quizzes",
+            f"Permanently delete all {len(ids)} filtered quiz(zes)?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            pomo.quiz_bank.delete_items(ids)
+            self.refresh()
 
 
 class SettingsDialog(QDialog):
     def __init__(self, parent=None, initial_tab: int | None = None) -> None:
         super().__init__(parent or mw)
         self.setWindowTitle("Steady Pomodoro")
-        self.setMinimumSize(600, 660)
-        self.resize(620, 780)
+        self.setMinimumSize(680, 660)
+        self.resize(710, 780)
         c = conf()
         self._saved_custom_position = c.get("custom_position")
 
@@ -2204,6 +2865,7 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(_scrollable_tab(self._timer_tab(c)), "Timer")
         self.tabs.addTab(_scrollable_tab(self._look_tab(c)), "Look")
         self.tabs.addTab(_scrollable_tab(self._breaks_tab(c)), "Breaks")
+        self.tabs.addTab(_scrollable_tab(self._quiz_tab(c)), "Quiz")
         self.tabs.addTab(_scrollable_tab(self._sound_tab(c)), "Sound")
         self.tabs.addTab(_scrollable_tab(self._prayer_tab(c)), "Prayer times")
         self.tabs.addTab(_scrollable_tab(self._telegram_tab(c)), "Telegram")
@@ -2230,13 +2892,14 @@ class SettingsDialog(QDialog):
         self.position.currentIndexChanged.connect(self.preview)
         self.thread_position.currentIndexChanged.connect(self.preview)
         for box in (self.show_time, self.show_thread, self.break_screen, self.draggable, self.games_on,
-                    self.stats_on, self.card_mode, self.menubar_counter):
+                    self.stats_on, self.quiz_enabled, self.card_mode, self.menubar_counter):
             box.toggled.connect(self.preview)
         self.name.textChanged.connect(self.preview)
         self.sound.currentIndexChanged.connect(self._sound_changed)
         self.sound_volume.valueChanged.connect(self.preview)
         self.sound_during.currentIndexChanged.connect(self.preview)
         self.break_screen.toggled.connect(self._sync_games)
+        self.break_screen.toggled.connect(self._sync_quiz_widgets)
 
         self.card_mode.toggled.connect(self._refresh_log_tab)
         self.card_target.valueChanged.connect(self._refresh_log_tab)
@@ -2244,6 +2907,7 @@ class SettingsDialog(QDialog):
         self.cycle.valueChanged.connect(self._refresh_log_tab)
 
         self._sync_card_mode()
+        self._sync_quiz_widgets()
         self._sync_prayer_widgets()
         self._sync_telegram_widgets()
         self._refresh_log_tab()
@@ -2604,6 +3268,263 @@ class SettingsDialog(QDialog):
         else:
             text = "Needs \u201cCover the card during breaks\u201d (Look tab) to be on."
         self.games_note.setText(text)
+
+    # ------------------------------------------------------------------ quiz tab
+    def _quiz_tab(self, c: dict) -> QWidget:
+        w = QWidget()
+        outer = QVBoxLayout(w)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(8)
+
+        self.quiz_enabled = QCheckBox("Enable quiz mode on the break screen")
+        self.quiz_enabled.setChecked(bool(c.get("quiz_enabled")))
+        intro = _note_label(
+            "Adds a Quiz icon to the break screen to practice USMLE/NBME-style single-best-answer "
+            "questions generated from the flashcards you just reviewed."
+        )
+        outer.addWidget(self.quiz_enabled)
+        outer.addWidget(intro)
+
+        self.quiz_body = QWidget()
+        form = _setup_form(self.quiz_body, margins=(0, 6, 0, 0))
+
+        form.addRow(_section_heading("Prompt & language", top_margin=4))
+
+        self.quiz_language = QComboBox()
+        for label, val in quiz.QUIZ_LANGUAGES:
+            self.quiz_language.addItem(label, val)
+        self.quiz_language.setCurrentIndex(
+            max(0, self.quiz_language.findData(c.get("quiz_language") or "it"))
+        )
+        form.addRow("Quiz language", self.quiz_language)
+
+        prompt_txt = (c.get("quiz_prompt") or "").strip() or quiz.DEFAULT_QUIZ_PROMPT
+        self.quiz_prompt = _CompactTextEdit(prompt_txt, height=130)
+        form.addRow("System prompt", self.quiz_prompt)
+
+        prompt_btn_row = QWidget()
+        pb_lay = QHBoxLayout(prompt_btn_row)
+        pb_lay.setContentsMargins(0, 0, 0, 0)
+        self.quiz_restore_btn = QPushButton("Restore default prompt")
+        self.quiz_restore_btn.clicked.connect(self._restore_quiz_prompt)
+        pb_lay.addWidget(self.quiz_restore_btn)
+        pb_lay.addStretch(1)
+        form.addRow("", prompt_btn_row)
+        form.addRow(
+            _note_label(
+                "Fixed rules stay at the top for prompt caching; selected note IDs, note text, "
+                "and target question count (N/2 to N) are appended at the bottom."
+            )
+        )
+
+        form.addRow(_section_heading("Deck & card filter"))
+
+        self.quiz_filter_scope = QComboBox()
+        self.quiz_filter_scope.addItem("All reviewed cards in session", "all")
+        self.quiz_filter_scope.addItem("Custom Anki search query", "query")
+        self.quiz_filter_scope.setCurrentIndex(
+            max(0, self.quiz_filter_scope.findData(c.get("quiz_filter_scope") or "all"))
+        )
+        form.addRow("Card pool", self.quiz_filter_scope)
+
+        self.quiz_filter_query = QLineEdit(c.get("quiz_filter_query") or "")
+        self.quiz_filter_query.setPlaceholderText(
+            'e.g. "deck:AnKing Step Deck" OR "deck:Patologia generale" -is:suspended'
+        )
+        form.addRow("Custom query", self.quiz_filter_query)
+
+        form.addRow(_section_heading("LLM model"))
+
+        self.quiz_llm_preset = QComboBox()
+        for label, key, _url, _model in quiz.LLM_PRESETS:
+            self.quiz_llm_preset.addItem(label, key)
+        self.quiz_llm_preset.setCurrentIndex(
+            max(0, self.quiz_llm_preset.findData(c.get("quiz_llm_preset") or "openrouter"))
+        )
+        form.addRow("Preset", self.quiz_llm_preset)
+
+        self.quiz_llm_base_url = QLineEdit(
+            c.get("quiz_llm_base_url") or DEFAULTS["quiz_llm_base_url"]
+        )
+        self.quiz_llm_base_url.setPlaceholderText("https://openrouter.ai/api/v1")
+        form.addRow("Base URL", self.quiz_llm_base_url)
+
+        key_row = QWidget()
+        k_lay = QHBoxLayout(key_row)
+        k_lay.setContentsMargins(0, 0, 0, 0)
+        k_lay.setSpacing(6)
+        self.quiz_llm_api_key = QLineEdit(c.get("quiz_llm_api_key") or "")
+        self.quiz_llm_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.quiz_llm_api_key.setPlaceholderText("API key (not required for local Ollama)")
+        self.quiz_key_toggle = QPushButton("Show")
+        self.quiz_key_toggle.clicked.connect(self._toggle_quiz_key)
+        k_lay.addWidget(self.quiz_llm_api_key, 1)
+        k_lay.addWidget(self.quiz_key_toggle)
+        form.addRow("API Key", key_row)
+
+        model_row = QWidget()
+        m_lay = QHBoxLayout(model_row)
+        m_lay.setContentsMargins(0, 0, 0, 0)
+        m_lay.setSpacing(6)
+        self.quiz_llm_model = QComboBox()
+        self.quiz_llm_model.setEditable(True)
+        cur_model = str(c.get("quiz_llm_model") or DEFAULTS["quiz_llm_model"]).strip()
+        seen_models: list[str] = []
+        for _lbl, _k, _u, default_m in quiz.LLM_PRESETS:
+            if default_m and default_m not in seen_models:
+                seen_models.append(default_m)
+        if cur_model and cur_model not in seen_models:
+            seen_models.insert(0, cur_model)
+        for m in seen_models:
+            self.quiz_llm_model.addItem(m)
+        self.quiz_llm_model.setCurrentText(cur_model)
+
+        self.quiz_load_models_btn = QPushButton("Load models")
+        self.quiz_load_models_btn.clicked.connect(self._load_quiz_models)
+        self.quiz_test_llm_btn = QPushButton("Test")
+        self.quiz_test_llm_btn.clicked.connect(self._test_quiz_llm)
+        m_lay.addWidget(self.quiz_llm_model, 1)
+        m_lay.addWidget(self.quiz_load_models_btn)
+        m_lay.addWidget(self.quiz_test_llm_btn)
+        form.addRow("Model", model_row)
+
+        self.quiz_llm_structured = QCheckBox(
+            "Force structured JSON output via schema (experimental)"
+        )
+        self.quiz_llm_structured.setChecked(bool(c.get("quiz_llm_structured_output")))
+        form.addRow(self.quiz_llm_structured)
+
+        self.quiz_llm_status = _note_label()
+        form.addRow("", self.quiz_llm_status)
+
+        form.addRow(_section_heading("Quiz bank"))
+        bank_row = QWidget()
+        bk_lay = QHBoxLayout(bank_row)
+        bk_lay.setContentsMargins(0, 0, 0, 0)
+        bk_lay.setSpacing(8)
+        self.quiz_bank_btn = QPushButton("Manage Quiz Bank…")
+        self.quiz_bank_btn.clicked.connect(self._open_quiz_bank_from_settings)
+        self.quiz_bank_summary = _note_label()
+        bk_lay.addWidget(self.quiz_bank_btn)
+        bk_lay.addWidget(self.quiz_bank_summary, 1)
+        form.addRow(bank_row)
+        self._refresh_quiz_bank_summary()
+
+        outer.addWidget(self.quiz_body)
+        outer.addStretch(1)
+
+        self.quiz_enabled.toggled.connect(self._sync_quiz_widgets)
+        self.quiz_filter_scope.currentIndexChanged.connect(self._sync_quiz_widgets)
+        self.quiz_llm_preset.currentIndexChanged.connect(self._on_quiz_preset_changed)
+        return w
+
+    def _sync_quiz_widgets(self, *_args) -> None:
+        if not hasattr(self, "quiz_body"):
+            return
+        cover = self.break_screen.isChecked()
+        on = cover and self.quiz_enabled.isChecked()
+        self.quiz_enabled.setEnabled(cover)
+        self.quiz_body.setEnabled(on)
+        if hasattr(self, "quiz_filter_query"):
+            self.quiz_filter_query.setEnabled(
+                on and (self.quiz_filter_scope.currentData() == "query")
+            )
+
+    def _restore_quiz_prompt(self) -> None:
+        self.quiz_prompt.setPlainText(quiz.DEFAULT_QUIZ_PROMPT)
+
+    def _on_quiz_preset_changed(self, *_args) -> None:
+        key = self.quiz_llm_preset.currentData()
+        for _lbl, pk, url, model in quiz.LLM_PRESETS:
+            if pk == key:
+                if url:
+                    self.quiz_llm_base_url.setText(url)
+                if model:
+                    self.quiz_llm_model.setCurrentText(model)
+                break
+
+    def _toggle_quiz_key(self) -> None:
+        hidden = self.quiz_llm_api_key.echoMode() == QLineEdit.EchoMode.Password
+        self.quiz_llm_api_key.setEchoMode(
+            QLineEdit.EchoMode.Normal if hidden else QLineEdit.EchoMode.Password
+        )
+        self.quiz_key_toggle.setText("Hide" if hidden else "Show")
+
+    def _load_quiz_models(self) -> None:
+        base_url = self.quiz_llm_base_url.text().strip()
+        api_key = self.quiz_llm_api_key.text().strip()
+        preset = str(self.quiz_llm_preset.currentData() or "custom")
+        self.quiz_load_models_btn.setEnabled(False)
+        self.quiz_llm_status.setText("Loading models…")
+
+        def worker() -> None:
+            models: list[str] = []
+            err = ""
+            try:
+                models = quiz.fetch_models(base_url, api_key, preset=preset)
+            except Exception as exc:
+                err = str(exc)
+
+            def done() -> None:
+                if not self.isVisible():
+                    return
+                self.quiz_load_models_btn.setEnabled(True)
+                if err:
+                    self.quiz_llm_status.setText(f"Error: {err}")
+                    return
+                cur = self.quiz_llm_model.currentText().strip()
+                self.quiz_llm_model.clear()
+                for m in models:
+                    self.quiz_llm_model.addItem(m)
+                if cur:
+                    self.quiz_llm_model.setCurrentText(cur)
+                self.quiz_llm_status.setText(f"Loaded {len(models)} models.")
+
+            QTimer.singleShot(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _test_quiz_llm(self) -> None:
+        base_url = self.quiz_llm_base_url.text().strip()
+        api_key = self.quiz_llm_api_key.text().strip()
+        model = self.quiz_llm_model.currentText().strip()
+        preset = str(self.quiz_llm_preset.currentData() or "custom")
+        self.quiz_test_llm_btn.setEnabled(False)
+        self.quiz_llm_status.setText("Testing connection…")
+
+        def worker() -> None:
+            reply = ""
+            err = ""
+            try:
+                reply = quiz.test_connection(base_url, api_key, model, preset=preset)
+            except Exception as exc:
+                err = str(exc)
+
+            def done() -> None:
+                if not self.isVisible():
+                    return
+                self.quiz_test_llm_btn.setEnabled(True)
+                self.quiz_llm_status.setText(
+                    f"Error: {err}" if err else f"Connection OK ({reply})"
+                )
+
+            QTimer.singleShot(0, done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_quiz_bank_summary(self) -> None:
+        if not hasattr(self, "quiz_bank_summary"):
+            return
+        items = pomo.quiz_bank.all_items()
+        unans = sum(1 for x in items if x.get("status") == "unanswered")
+        wrong = sum(1 for x in items if x.get("status") == "wrong")
+        self.quiz_bank_summary.setText(
+            f"{len(items)} saved · {unans} unanswered · {wrong} wrong"
+        )
+
+    def _open_quiz_bank_from_settings(self) -> None:
+        QuizBankDialog(self).exec()
+        self._refresh_quiz_bank_summary()
 
     def _sound_tab(self, c: dict) -> QWidget:
         w = QWidget()
@@ -3245,6 +4166,16 @@ class SettingsDialog(QDialog):
             telegram_nag_message=str(
                 first_bot.get("nag_message") or DEFAULTS["telegram_nag_message"]
             ),
+            quiz_enabled=self.quiz_enabled.isChecked(),
+            quiz_language=self.quiz_language.currentData() or "it",
+            quiz_prompt=self.quiz_prompt.toPlainText().strip(),
+            quiz_filter_scope=self.quiz_filter_scope.currentData() or "all",
+            quiz_filter_query=self.quiz_filter_query.text().strip(),
+            quiz_llm_preset=self.quiz_llm_preset.currentData() or "openrouter",
+            quiz_llm_base_url=self.quiz_llm_base_url.text().strip(),
+            quiz_llm_api_key=self.quiz_llm_api_key.text().strip(),
+            quiz_llm_model=self.quiz_llm_model.currentText().strip(),
+            quiz_llm_structured_output=self.quiz_llm_structured.isChecked(),
         )
 
     def preview(self, *_args) -> None:
@@ -3291,6 +4222,10 @@ class SettingsDialog(QDialog):
 
 def open_settings(*_args, tab: int | None = None) -> None:
     SettingsDialog(mw, initial_tab=tab).exec()
+
+
+def open_quiz_bank(*_args) -> None:
+    QuizBankDialog(mw).exec()
 
 
 # --------------------------------------------------------------------------- wiring

@@ -11,13 +11,14 @@ A quiet, customizable Pomodoro timer & study focus companion for Anki's reviewer
 - **Quick Triple-Space Skip**: Optional 3× rapid Spacebar press on the break screen to skip straight back to focus (syncing first if still inside the tolerance buffer).
 - **Break End Modes**: Immediately return to review, stay on a blinking `0:00`, or switch to an Overtime Stopwatch (`+mm:ss`) until you click to resume.
 - **Multi-Bot Telegram Notifications**: Configure multiple Telegram bots, each with its own template, relative timing offset (before/at/after break end), optional heads-up, and second reminder (automatically cancelled if you resume studying).
-- **Persistent Session Log & Progress Chart**: Saves daily progress across Anki restarts (`user_files/session_state.json`), provides a **Log** tab & menu viewer, and visualizes daily completion + stacked session bars (`Again / Hard / Good / Easy`) with a retention sparkline on the break screen.
+- **Persistent Session Log & Progress Chart**: Saves daily progress across Anki restarts (`user_files/session_state.json`), provides a **Log** tab & menu viewer, and visualizes daily completion + stacked session bars (`Again / Hard / Good / Easy`) with click / `Cmd+Click` multi-session selection and a retention sparkline on the break screen.
+- **USMLE/NBME Qbank Break Quiz Mode (optional)**: Practice 5-option single-best-answer clinical vignettes generated from your reviewed cards (`N/2..N` questions) in a split-view panel (auto-pauses and resumes the break timer), with prompt-cache-friendly ordering, custom Anki search pre-filtering, programmatic Note ID verification, smart recycling of unanswered quizzes, clickable `Note #N` links, and a full **Quiz Bank…** manager.
 - **Optional Prayer-Time Pauses**: Offline prayer-time calculation and automatic study pauses.
 
 ## Installation
 
 ### Option 1 — `.ankiaddon` Release (Recommended)
-1. Download the latest `.ankiaddon` file (e.g. `steady_pomodoro-v0.1.0.ankiaddon`) from the [Releases](https://github.com/atturk/anki-SteadyPomodoro/releases) page.
+1. Download the latest `.ankiaddon` file (e.g. `steady_pomodoro-v0.2.0.ankiaddon`) from the [Releases](https://github.com/atturk/anki-SteadyPomodoro/releases) page.
 2. Double-click the file or open **Anki → Tools → Add-ons → Install from file…** and restart Anki.
 
 ### Option 2 — From Source

@@ -74,3 +74,12 @@ Use **Tools → Steady Pomodoro → Settings…** for a friendlier settings wind
 **Daily session persistence & Log tab.**
 
 - Current session progress (`cards_done` globally across all decks, timer `focus_remaining`, completed session count in the cycle, and today's completed session history) is automatically saved in `user_files/session_state.json` across Anki restarts for the same study day. View or clear today's log from **Settings → Log** or **Tools → Steady Pomodoro → Today's session log…**.
+
+**Qbank Break Quiz Mode (optional, off by default).** Easiest to set up in Settings → Quiz.
+
+- `quiz_enabled`: show the Quiz icon on the break screen (`Pause` and `Skip` always render as compact icons with tooltips).
+- `quiz_language`: `it` (Italian, default), `en` (English), or `auto` (match the reviewed flashcard language).
+- `quiz_prompt`: custom USMLE/NBME Single-Best-Answer system prompt (fixed at the top for LLM prompt caching; reviewed flashcards and target question count `N/2..N` are appended at the bottom).
+- `quiz_filter_scope` / `quiz_filter_query`: filter which reviewed notes from the selected break session bar(s) (`Click` / `Cmd+Click`) are sent for quiz generation (`all` or Anki search query).
+- `quiz_llm_preset` / `quiz_llm_base_url` / `quiz_llm_api_key` / `quiz_llm_model` / `quiz_llm_structured_output`: configure OpenRouter, OpenAI, Google Gemini, Anthropic, local Ollama, or custom OpenAI-compatible endpoints.
+- Saved quizzes and answers are stored in `user_files/quiz_bank.json` with smart recycling, programmatic Note ID verification/repair, and a full **Quiz Bank…** manager.

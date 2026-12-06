@@ -86,5 +86,15 @@
   "telegram_heads_up_seconds": 0,
   "telegram_heads_up_message": "Heads up: your break ends in {seconds_left}s!",
   "telegram_nag_minutes": 0,
-  "telegram_nag_message": "Still away? Your break ended {nag_minutes} min ago — come back to Anki!"
+  "telegram_nag_message": "Still away? Your break ended {nag_minutes} min ago — come back to Anki!",
+  "quiz_enabled": false,
+  "quiz_language": "it",
+  "quiz_prompt": "",
+  "quiz_filter_scope": "all",
+  "quiz_filter_query": "",
+  "quiz_llm_preset": "openrouter",
+  "quiz_llm_base_url": "https://openrouter.ai/api/v1",
+  "quiz_llm_api_key": "",
+  "quiz_llm_model": "google/gemini-2.5-flash",
+  "quiz_llm_structured_output": false
 }

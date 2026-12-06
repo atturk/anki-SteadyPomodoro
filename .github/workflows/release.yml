@@ -21,8 +21,10 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Syntax check Python modules
-        run: python -m py_compile __init__.py coach.py messages.py prayer_times.py stats.py telegram_bot.py
+      - name: Syntax check & unit tests
+        run: |
+          python -m py_compile __init__.py coach.py messages.py prayer_times.py quiz.py stats.py telegram_bot.py
+          python -m unittest discover -s tests -p "test_quiz.py" -v
 
       - name: Package .ankiaddon archive
         shell: bash
@@ -34,6 +36,7 @@ jobs:
             -x ".git/*" \
             -x ".github/*" \
             -x ".gitignore" \
+            -x "tests/*" \
             -x "meta.json" \
             -x "user_files/*" \
             -x "__pycache__/*" \

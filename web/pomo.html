@@ -52,8 +52,16 @@
         <div id="sp-break-meta"></div>
         <div id="sp-coach-line"></div>
         <div class="sp-break-actions">
-          <span class="sp-text-btn" role="button" id="sp-break-toggle" data-cmd="toggle">Start break</span>
-          <span class="sp-text-btn sp-quiet" role="button" id="sp-break-skip" data-cmd="skip">Skip break</span>
+          <span class="sp-break-icon-btn" role="button" id="sp-break-toggle" data-cmd="toggle" title="Pause break">
+            <svg viewBox="0 0 16 16" class="sp-ico-break-pause"><path d="M5.5 3.5v9M10.5 3.5v9"/></svg>
+            <svg viewBox="0 0 16 16" class="sp-ico-break-play"><path class="sp-solid" d="M5 3.4v9.2a.5.5 0 0 0 .76.43l7.1-4.6a.5.5 0 0 0 0-.86L5.76 2.97A.5.5 0 0 0 5 3.4z"/></svg>
+          </span>
+          <span class="sp-break-icon-btn sp-quiet" role="button" id="sp-break-skip" data-cmd="skip" title="Skip break">
+            <svg viewBox="0 0 16 16"><path d="M4 3.6L9.5 8 4 12.4"/><path d="M11.8 3.6v8.8"/></svg>
+          </span>
+          <span class="sp-break-icon-btn sp-quiz-launch-btn" role="button" id="sp-break-quiz" data-local="quizstart" title="Practice Qbank quiz from reviewed cards">
+            <svg viewBox="0 0 16 16"><path d="M3.2 3.2h9.6a1 1 0 0 1 1 1v7.6a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1V4.2a1 1 0 0 1 1-1z"/><path d="M5.2 6.3h5.6M5.2 8.7h3.6"/><circle cx="10.8" cy="9.2" r="1.1" class="sp-solid"/></svg>
+          </span>
           <span class="sp-text-btn sp-quiet sp-sound-btn sp-icon-btn" role="button" data-local="mute" title="Mute the background sound for this break">
             <svg viewBox="0 0 16 16" class="sp-ico-sound"><path class="sp-solid" d="M3 6.2h2.2L8.4 3.6v8.8L5.2 9.8H3z"/><path d="M10.6 5.6a3.4 3.4 0 0 1 0 4.8M12.4 3.9a5.8 5.8 0 0 1 0 8.2"/></svg><svg viewBox="0 0 16 16" class="sp-ico-muted"><path class="sp-solid" d="M3 6.2h2.2L8.4 3.6v8.8L5.2 9.8H3z"/><path d="M10.8 6.2l3 3.6M13.8 6.2l-3 3.6"/></svg>
           </span>
@@ -94,6 +102,73 @@
         </div>
       </div>
       <div class="sp-b-game"><div id="sp-game"></div></div>
+      <div class="sp-b-quiz" id="sp-quiz-panel" aria-live="polite">
+        <div class="sp-q-head">
+          <div class="sp-q-meta">
+            <span id="sp-q-counter">Quiz</span>
+            <span id="sp-q-more-badge">Adding new…</span>
+          </div>
+          <div class="sp-q-head-actions">
+            <span class="sp-q-icon-btn" role="button" id="sp-q-regen" data-cmd="quizregen" title="Generate new questions from selected pool">
+              <svg viewBox="0 0 16 16"><path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4"/><path d="M3.4 2.6v2.6h2.6"/></svg>
+            </span>
+            <span class="sp-q-icon-btn sp-q-del-btn" role="button" id="sp-q-del" data-local="quizdelask" title="Delete this quiz permanently">
+              <svg viewBox="0 0 16 16"><path d="M3.2 4.4h9.6M6 4.4V3.1h4v1.3M4.8 4.4l.6 8.3h5.2l.6-8.3"/></svg>
+            </span>
+            <span class="sp-q-icon-btn" role="button" id="sp-q-close" data-cmd="quizclose" title="Exit quiz and resume break timer">
+              <svg viewBox="0 0 16 16"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>
+            </span>
+          </div>
+        </div>
+
+        <div id="sp-q-del-confirm">
+          <span>Delete this quiz permanently?</span>
+          <div class="sp-q-del-actions">
+            <span class="sp-q-pill-btn" role="button" data-local="quizdelcancel">Cancel</span>
+            <span class="sp-q-pill-btn sp-q-danger" role="button" data-local="quizdelconfirm">Delete</span>
+          </div>
+        </div>
+
+        <div id="sp-q-skeleton">
+          <div class="sp-skel sp-skel-title"></div>
+          <div class="sp-skel sp-skel-line"></div>
+          <div class="sp-skel sp-skel-line"></div>
+          <div class="sp-skel sp-skel-line sp-short"></div>
+          <div class="sp-skel sp-skel-opt"></div>
+          <div class="sp-skel sp-skel-opt"></div>
+          <div class="sp-skel sp-skel-opt"></div>
+          <div class="sp-skel sp-skel-opt"></div>
+          <div class="sp-skel sp-skel-opt"></div>
+        </div>
+
+        <div id="sp-q-error"></div>
+
+        <div id="sp-q-body">
+          <div id="sp-q-stem"></div>
+          <div id="sp-q-options"></div>
+          <div id="sp-q-feedback">
+            <div id="sp-q-verdict"></div>
+            <div id="sp-q-explanation"></div>
+            <div id="sp-q-notes"></div>
+          </div>
+          <div class="sp-q-foot">
+            <span class="sp-q-nav-btn" role="button" id="sp-q-prev" data-cmd="quizprev">Previous</span>
+            <span class="sp-q-nav-btn sp-q-primary" role="button" id="sp-q-next" data-cmd="quiznext">Next</span>
+          </div>
+        </div>
+
+        <div id="sp-q-done">
+          <div class="sp-q-done-icon">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.4l2.4 2.4 4.8-5.1"/></svg>
+          </div>
+          <div class="sp-q-done-title">Quiz session complete!</div>
+          <div id="sp-q-done-score"></div>
+          <div class="sp-q-done-actions">
+            <span class="sp-q-nav-btn" role="button" data-cmd="quizprev">Review answers</span>
+            <span class="sp-q-nav-btn sp-q-primary" role="button" data-cmd="quizclose">Back to break</span>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 

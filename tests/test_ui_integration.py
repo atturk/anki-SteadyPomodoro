@@ -1,0 +1,528 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import types
+from pathlib import Path
+
+from PyQt6 import QtCore, QtWidgets
+
+ADDON_DIR = Path(__file__).resolve().parent.parent
+
+
+def install_anki_mocks(cfg: dict) -> dict:
+    anki_mod = types.ModuleType("anki")
+    anki_hooks = types.ModuleType("anki.hooks")
+
+    def _wrap(orig, fn, pos="after"):
+        if pos == "around":
+            def wrapper(self, *args, **kwargs):
+                return fn(self, *args, _old=orig, **kwargs)
+
+            return wrapper
+        return orig
+
+    anki_hooks.wrap = _wrap
+    anki_mod.hooks = anki_hooks
+    sys.modules["anki"] = anki_mod
+    sys.modules["anki.hooks"] = anki_hooks
+
+    aqt_mod = types.ModuleType("aqt")
+    aqt_qt = types.ModuleType("aqt.qt")
+    for mod in (QtWidgets, QtCore):
+        for attr in dir(mod):
+            if not attr.startswith("__"):
+                setattr(aqt_qt, attr, getattr(mod, attr))
+    from PyQt6 import QtGui
+
+    for attr in dir(QtGui):
+        if not attr.startswith("__"):
+            setattr(aqt_qt, attr, getattr(QtGui, attr))
+
+    class HookList(list):
+        pass
+
+    hooks_obj = types.SimpleNamespace(
+        webview_will_set_content=HookList(),
+        webview_did_receive_js_message=HookList(),
+        reviewer_did_show_question=HookList(),
+        reviewer_did_show_answer=HookList(),
+        state_did_change=HookList(),
+        state_shortcuts_will_change=HookList(),
+        reviewer_did_answer_card=HookList(),
+        reviewer_will_answer_card=HookList(),
+        state_did_undo=HookList(),
+        profile_will_close=HookList(),
+        profile_did_open=HookList(),
+        theme_did_change=HookList(),
+        sync_will_start=lambda: None,
+        sync_did_finish=lambda: None,
+    )
+
+    class DummyReviewer:
+        def __init__(self):
+            self.card = types.SimpleNamespace(id=999)
+            self.state = "question"
+            self._states_mutated = True
+            self.blocked_link_calls = 0
+            self.answer_buttons_shown = 0
+
+        def onEnterKey(self):
+            pass
+
+        def _linkHandler(self, url):
+            if url == "statesMutated":
+                self._states_mutated = True
+            else:
+                self.blocked_link_calls += 1
+
+        def _showAnswerButton(self):
+            self.answer_buttons_shown += 1
+
+        def _showEaseButtons(self):
+            pass
+
+    class DummyMenu(QtWidgets.QMenu):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+
+    class DummyAddonManager:
+        def __init__(self, c):
+            self._c = c
+
+        def getConfig(self, _name):
+            return dict(self._c)
+
+        def writeConfig(self, _name, new_c):
+            self._c.clear()
+            self._c.update(new_c)
+
+        def setConfigAction(self, _name, _fn):
+            pass
+
+    class DummyNote:
+        def __init__(self, nid: int, text: str):
+            self.id = nid
+            self._d = {"Text": text, "Extra": f"Extra info for note {nid}"}
+
+        def keys(self):
+            return list(self._d.keys())
+
+        def __getitem__(self, k):
+            return self._d[k]
+
+    class DummyDB:
+        def __init__(self):
+            self.last_ease = 3
+            self.card_to_note: dict[int, int] = {}
+
+        def first(self, _sql, cid):
+            return (self.last_ease, 1, 5000)
+
+        def scalar(self, sql, cid):
+            if "from cards" in sql:
+                return self.card_to_note.get(cid, 5000 + int(cid))
+            return 2
+
+    class DummySched:
+        day_cutoff = 1900000000
+
+        def counts(self):
+            return (10, 0, 15)
+
+    class DummyCol:
+        def __init__(self):
+            self.db = DummyDB()
+            self.sched = DummySched()
+            self.allowed_query_nids: set[int] | None = None
+            self.notes: dict[int, DummyNote] = {}
+
+        def find_notes(self, query: str):
+            if self.allowed_query_nids is not None:
+                return sorted(self.allowed_query_nids)
+            return sorted(self.notes.keys())
+
+        def get_note(self, nid: int):
+            if nid in self.notes:
+                return self.notes[nid]
+            return DummyNote(nid, f"Concept for note {nid}")
+
+    class DummyMenuBar(QtWidgets.QMenuBar):
+        pass
+
+    class DummyMainWindow(QtWidgets.QWidget):
+        def __init__(self):
+            super().__init__()
+            self.state = "review"
+            self.col = DummyCol()
+            self.reviewer = DummyReviewer()
+            self.reviewer.web = types.SimpleNamespace(eval=lambda _js: None, setFocus=lambda: None)
+            self.bottomWeb = types.SimpleNamespace(
+                setEnabled=lambda _b: None,
+                isEnabled=lambda: True,
+                eval=lambda _js: None,
+            )
+            self.stateShortcuts = []
+            self.addonManager = DummyAddonManager(cfg)
+            self.form = types.SimpleNamespace(
+                menuTools=DummyMenu("Tools"),
+                menubar=DummyMenuBar(),
+                actionUndo=types.SimpleNamespace(setEnabled=lambda _b: None),
+            )
+            self._menubar = self.form.menubar
+
+        def menuBar(self):
+            return self._menubar
+
+        def moveToState(self, s):
+            self.state = s
+
+        def update_undo_actions(self):
+            pass
+
+    mw = DummyMainWindow()
+    aqt_mod.mw = mw
+    aqt_mod.gui_hooks = hooks_obj
+    aqt_mod.qt = aqt_qt
+
+    aqt_rev = types.ModuleType("aqt.reviewer")
+    aqt_rev.Reviewer = DummyReviewer
+    aqt_utils = types.ModuleType("aqt.utils")
+    aqt_utils.showInfo = lambda *a, **kw: None
+    aqt_utils.tooltip = lambda *a, **kw: None
+    aqt_theme = types.ModuleType("aqt.theme")
+    aqt_theme.theme_manager = types.SimpleNamespace(night_mode=False)
+
+    sys.modules["aqt"] = aqt_mod
+    sys.modules["aqt.qt"] = aqt_qt
+    sys.modules["aqt.reviewer"] = aqt_rev
+    sys.modules["aqt.utils"] = aqt_utils
+    sys.modules["aqt.theme"] = aqt_theme
+    return {"mw": mw, "hooks": hooks_obj}
+
+
+def load_addon_package():
+    pkg_name = "steady_pomo_testpkg"
+    pkg_spec = importlib.util.spec_from_file_location(
+        pkg_name,
+        ADDON_DIR / "__init__.py",
+        submodule_search_locations=[str(ADDON_DIR)],
+    )
+    assert pkg_spec and pkg_spec.loader
+    mod = importlib.util.module_from_spec(pkg_spec)
+    sys.modules[pkg_name] = mod
+    pkg_spec.loader.exec_module(mod)
+    return mod
+
+
+def check_widget_layout(slug: str, container: QtWidgets.QWidget) -> list[str]:
+    issues: list[str] = []
+    container.ensurePolished()
+    container.adjustSize()
+    QtWidgets.QApplication.processEvents()
+
+    boxes: list[tuple[QtWidgets.QWidget, QtCore.QRect, str]] = []
+    for child in container.findChildren(QtWidgets.QWidget):
+        if not child.isVisibleTo(container):
+            continue
+        if isinstance(
+            child,
+            (
+                QtWidgets.QLabel,
+                QtWidgets.QCheckBox,
+                QtWidgets.QPushButton,
+                QtWidgets.QLineEdit,
+                QtWidgets.QComboBox,
+                QtWidgets.QSpinBox,
+                QtWidgets.QDoubleSpinBox,
+                QtWidgets.QPlainTextEdit,
+                QtWidgets.QTableWidget,
+                QtWidgets.QListWidget,
+            ),
+        ):
+            tl = child.mapTo(container, QtCore.QPoint(0, 0))
+            rect = QtCore.QRect(tl, child.size())
+            if isinstance(child, QtWidgets.QLabel) and child.wordWrap():
+                h_for_w = child.heightForWidth(max(40, rect.width()))
+                if h_for_w > rect.height() + 4:
+                    issues.append(
+                        f"[{slug}] QLabel clipped: h={rect.height()} < need={h_for_w}: {child.text()[:60]!r}"
+                    )
+            if isinstance(child, (QtWidgets.QLineEdit, QtWidgets.QComboBox, QtWidgets.QPushButton, QtWidgets.QCheckBox)):
+                if rect.height() < 16 or rect.width() < 16:
+                    issues.append(f"[{slug}] Tiny widget {type(child).__name__}: {rect}")
+            boxes.append((child, rect, child.objectName() or type(child).__name__))
+
+    for i in range(len(boxes)):
+        w1, r1, n1 = boxes[i]
+        for j in range(i + 1, len(boxes)):
+            w2, r2, n2 = boxes[j]
+            if w1.isAncestorOf(w2) or w2.isAncestorOf(w1):
+                continue
+            inter = r1.intersected(r2)
+            if inter.width() > 2 and inter.height() > 2:
+                issues.append(f"[{slug}] Overlap ({inter.width()}x{inter.height()}) between {n1} and {n2}")
+    return issues
+
+
+def main() -> int:
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    cfg = {
+        "card_mode": True,
+        "card_target": 25,
+        "sessions_before_long_break": 4,
+        "break_tolerance_seconds": 5,
+        "auto_sync_on_break": False,
+        "triple_space_skip": True,
+        "break_end_action": "return",
+        "break_screen": True,
+        "quiz_enabled": True,
+        "quiz_language": "it",
+        "quiz_filter_scope": "all",
+        "quiz_filter_query": "",
+        "quiz_llm_preset": "openrouter",
+        "quiz_llm_base_url": "https://openrouter.ai/api/v1",
+        "quiz_llm_api_key": "test-key",
+        "quiz_llm_model": "google/gemini-2.5-flash",
+    }
+
+    state_file = ADDON_DIR / "user_files" / "session_state.json"
+    bank_file = ADDON_DIR / "user_files" / "quiz_bank.json"
+    state_backup = state_file.read_bytes() if state_file.exists() else None
+    bank_backup = bank_file.read_bytes() if bank_file.exists() else None
+
+    try:
+        if state_file.exists():
+            state_file.unlink()
+        if bank_file.exists():
+            bank_file.unlink()
+
+        env = install_anki_mocks(cfg)
+        mw = env["mw"]
+        mod = load_addon_package()
+        pomo = mod.pomo
+
+        # 1. Seed 3 completed sessions (including note_ids) + 3 cards in session 4
+        pomo.completed = 3
+        pomo.today_log = [
+            {"num": 1, "cycle_pos": 1, "cycle_len": 4, "started_at": "09:00", "ended_at": "09:20", "duration_sec": 1200, "mode": "cards", "cards": 25, "target": 25, "retention": 96, "per_card": 6, "again": 1, "hard": 2, "good": 18, "easy": 4, "new": 2, "note_ids": [101, 102], "break_kind": "short"},
+            {"num": 2, "cycle_pos": 2, "cycle_len": 4, "started_at": "09:25", "ended_at": "09:44", "duration_sec": 1140, "mode": "cards", "cards": 25, "target": 25, "retention": 92, "per_card": 7, "again": 2, "hard": 3, "good": 17, "easy": 3, "new": 1, "note_ids": [103, 104], "break_kind": "short"},
+            {"num": 3, "cycle_pos": 3, "cycle_len": 4, "started_at": "09:50", "ended_at": "10:12", "duration_sec": 1320, "mode": "cards", "cards": 25, "target": 25, "retention": 88, "per_card": 8, "again": 3, "hard": 2, "good": 16, "easy": 4, "new": 0, "note_ids": [105, 106], "break_kind": "short"},
+        ]
+        for cid, nid, ease in ((1001, 201, 3), (1002, 202, 1), (1003, 203, 4)):
+            mw.col.db.last_ease = ease
+            mw.col.db.card_to_note[cid] = nid
+            mod.on_did_answer(None, type("DummyCard", (), {"id": cid})(), ease)
+        pomo.save_state()
+
+        # Simulate restart roundtrip
+        pomo.completed = 0
+        pomo.cards_done = 0
+        pomo.today_log = []
+        pomo.session.reset()
+        pomo.load_state()
+        assert pomo.completed == 3
+        assert pomo.cards_done == 3
+        assert pomo.session.note_ids == [201, 202, 203]
+        print("PERSISTENCE_ROUNDTRIP_OK")
+
+        # Complete session 4 -> triggers LONG break
+        remaining_cards = 25 - pomo.cards_done
+        for i in range(remaining_cards):
+            cid = 2000 + i
+            mw.col.db.last_ease = 3
+            mw.col.db.card_to_note[cid] = 300 + (i % 5)  # notes 300..304
+            mod.on_did_answer(None, type("DummyCard", (), {"id": cid})(), 3)
+        mw.state = "review"
+        mw.reviewer.card = type("DummyCard", (), {"id": 999})()
+        mw.reviewer.state = "question"
+        mw.reviewer._states_mutated = False
+        mod.on_show_question(mw.reviewer.card)
+        assert pomo.completed == 4
+        assert pomo.mode == mod.LONG
+        assert pomo.today_log[-1]["note_ids"] == [201, 202, 203, 300, 301, 302, 303, 304]
+
+        # 2. Test _linkHandler passthrough
+        mw.reviewer._linkHandler("statesMutated")
+        assert mw.reviewer._states_mutated is True
+        before_blocked = mw.reviewer.blocked_link_calls
+        mw.reviewer._linkHandler("qaPresented:question:1:1")
+        assert mw.reviewer.blocked_link_calls == before_blocked + 1
+        mw.reviewer._linkHandler("ans")
+        mw.reviewer._linkHandler("ease1")
+        assert mw.reviewer.blocked_link_calls == before_blocked + 1
+        print("LINK_HANDLER_OK")
+
+        # 3. Test full Quiz controller flow (pre-filter + auto-pause + generation + answer + next + resume + recycle + delete)
+        orig_gen = mod.quiz.generate_quizzes_for_notes
+        orig_thread = mod.threading.Thread
+        orig_single = mod.QTimer.singleShot
+
+        class ImmediateThread:
+            def __init__(self, target=None, daemon=None):
+                self._target = target
+
+            def start(self):
+                if self._target:
+                    self._target()
+
+        generated_batches = []
+
+        def fake_generate(notes, min_q, max_q, **_kw):
+            generated_batches.append(([n["nid"] for n in notes], min_q, max_q))
+            return [
+                {
+                    "question": "Generated USMLE vignette",
+                    "options": ["Opt A", "Opt B", "Opt C", "Opt D", "Opt E"],
+                    "correct_index": 2,
+                    "explanation": "C is correct.",
+                    "note_ids": [notes[0]["nid"]],
+                }
+            ]
+
+        mod.quiz.generate_quizzes_for_notes = fake_generate
+        mod.threading.Thread = ImmediateThread
+        mod.QTimer.singleShot = lambda _ms, fn: fn() if callable(fn) else None
+
+        try:
+            # Query filter keeps only notes [101, 103, 300, 301]
+            cfg["quiz_filter_scope"] = "query"
+            cfg["quiz_filter_query"] = 'deck:"USMLE"'
+            mw.col.allowed_query_nids = {101, 103, 300, 301}
+
+            # Simulate running break timer -> start_quiz(session_nums=[1, 4])
+            # Session 1 has [101, 102], Session 4 has [201,202,203,300..304] -> filtered = [101, 300, 301] (N=3, need 2..3)
+            pomo.running = True
+            pomo.ends_at = 9999999999.0
+            pomo.start_quiz(session_nums=[1, 4], force_new=False)
+
+            assert pomo.running is False, "Break timer must auto-pause during quiz mode"
+            assert pomo._quiz_paused_timer is True
+            assert pomo.quiz_open is True
+            assert len(generated_batches) == 1
+            assert generated_batches[0] == ([101, 300, 301], 2, 3)
+
+            # Before answering: payload MUST hide explanation & note_ids
+            pl_unanswered = pomo.payload()["quiz"]
+            assert pl_unanswered["current"]["chosen"] is None
+            assert pl_unanswered["current"]["note_ids"] == []
+
+            qid = pl_unanswered["current"]["id"]
+            # Answer correctly -> bank records 'correct', payload exposes note_ids
+            pomo.answer_quiz(qid, 2)
+            pl_answered = pomo.payload()["quiz"]
+            assert pl_answered["current"]["chosen"] == 2
+            assert pl_answered["current"]["note_ids"] == [101]
+            assert pomo.quiz_bank.get(qid)["status"] == "correct"
+
+            # Next on last question -> completes quiz AND auto-resumes timer
+            pomo.next_quiz()
+            assert pomo.quiz_completed is True
+            assert pomo.running is True, "Break timer must resume when quiz completes"
+
+            # Delete confirmation flow / delete_quiz removes permanently
+            pomo.prev_quiz()
+            pomo.delete_quiz(qid)
+            assert pomo.quiz_bank.get(qid) is None
+
+            # Test recycling + close_quiz auto-resume
+            pomo.close_quiz()
+            assert pomo.quiz_open is False
+            pomo.quiz_bank.add_items([
+                {
+                    "question": "Recyclable Q",
+                    "options": ["A", "B", "C", "D", "E"],
+                    "correct_index": 0,
+                    "explanation": "Exp",
+                    "note_ids": [300, 301],
+                }
+            ])
+            # Filter to just 1 note [300] -> 1 recycled quiz satisfies ceil(1/2)=1 -> ZERO API calls!
+            mw.col.allowed_query_nids = {300}
+            pomo.running = True
+            pomo.start_quiz(session_nums=[4], force_new=False)
+            assert len(generated_batches) == 1, "Recycled quiz should skip LLM call when covering target"
+            assert pomo.running is False
+            pomo.close_quiz()
+            assert pomo.running is True, "Closing quiz with X must resume break timer"
+            print("QUIZ_FLOW_OK")
+        finally:
+            mod.quiz.generate_quizzes_for_notes = orig_gen
+            mod.threading.Thread = orig_thread
+            mod.QTimer.singleShot = orig_single
+
+        # 4. SettingsDialog layout & QuizBankDialog / QuizEditDialog checks
+        dlg = mod.SettingsDialog(mw)
+        dlg.show()
+        app.processEvents()
+
+        # Verify all 9 tabs exist and Quiz is at index 4, Log at index 8
+        assert dlg.tabs.count() == 9, f"Expected 9 tabs, got {dlg.tabs.count()}"
+        assert dlg.tabs.tabText(mod.QUIZ_TAB_INDEX) == "Quiz"
+        assert dlg.tabs.tabText(mod.LOG_TAB_INDEX) == "Log"
+
+        all_issues: list[str] = []
+        tab_names = [
+            "cards", "timer", "look", "breaks", "quiz",
+            "sound", "prayer_times", "telegram", "log",
+        ]
+        for idx, slug in enumerate(tab_names):
+            dlg.tabs.setCurrentIndex(idx)
+            app.processEvents()
+            page = dlg.tabs.currentWidget()
+            inner = page.widget() if isinstance(page, QtWidgets.QScrollArea) else page
+            all_issues.extend(check_widget_layout(slug, inner))
+        dlg.close()
+
+        # Check QuizBankDialog & QuizEditDialog layout
+        pomo.quiz_bank.add_items([
+            {
+                "question": "Bank dialog sample clinical vignette?",
+                "options": ["A", "B", "C", "D", "E"],
+                "correct_index": 1,
+                "explanation": "Explanation sample",
+                "note_ids": [300],
+            }
+        ])
+        bank_dlg = mod.QuizBankDialog(mw)
+        bank_dlg.show()
+        app.processEvents()
+        all_issues.extend(check_widget_layout("quiz_bank_dialog", bank_dlg))
+        assert bank_dlg.table.rowCount() >= 1
+
+        edit_dlg = mod.QuizEditDialog(pomo.quiz_bank.all_items()[0], bank_dlg)
+        edit_dlg.show()
+        app.processEvents()
+        all_issues.extend(check_widget_layout("quiz_edit_dialog", edit_dlg))
+        edit_dlg.close()
+        bank_dlg.close()
+
+        # Skip back to FOCUS cleanly
+        pomo.skip()
+        assert pomo.mode == mod.FOCUS
+
+        if all_issues:
+            print("LAYOUT_ISSUES_FOUND:")
+            for issue in all_issues:
+                print(" -", issue)
+            return 2
+        print("ALL_UI_INTEGRATION_CHECKS_PASSED")
+        return 0
+    finally:
+        if state_backup is None:
+            if state_file.exists():
+                state_file.unlink()
+        else:
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            state_file.write_bytes(state_backup)
+        if bank_backup is None:
+            if bank_file.exists():
+                bank_file.unlink()
+        else:
+            bank_file.parent.mkdir(parents=True, exist_ok=True)
+            bank_file.write_bytes(bank_backup)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
