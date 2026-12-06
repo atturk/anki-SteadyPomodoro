@@ -9,6 +9,7 @@ import html as html_lib
 import json
 import math
 import os
+import random
 import re
 import time
 import urllib.error
@@ -75,6 +76,7 @@ Return ONLY a valid JSON object (no markdown fences, no commentary outside JSON)
 Rules:
 - `options` MUST contain exactly 5 short strings (no "A) " prefix needed).
 - `correct_index` MUST be an integer from 0 to 4.
+- In `explanation`, NEVER refer to options by letter (e.g., "Option A", "Choice B", "A/B/C/D/E") because options may be shuffled; always refer to each option by its clinical, pharmacological, or conceptual name.
 - `note_ids` MUST be a non-empty array of integers taken verbatim from the `[Note ID: ...]` headers in the user message."""
 
 QUIZ_JSON_SCHEMA = {
@@ -309,7 +311,28 @@ def _parse_int_list(raw) -> list[int]:
     return out
 
 
-def parse_quizzes_response(raw_text: str) -> list[dict]:
+def shuffle_quiz_options(item: dict, rng: random.Random | None = None) -> dict:
+    """Returns a copy of a quiz dict with shuffled options and updated correct_index."""
+    opts = list(item.get("options") or [])
+    if len(opts) < 2:
+        return dict(item)
+    try:
+        orig_idx = int(item.get("correct_index", 0))
+    except (TypeError, ValueError):
+        orig_idx = 0
+    if not (0 <= orig_idx < len(opts)):
+        orig_idx = 0
+    paired = [(opt, idx == orig_idx) for idx, opt in enumerate(opts)]
+    (rng or random).shuffle(paired)
+    new_opts = [p[0] for p in paired]
+    new_idx = next((idx for idx, p in enumerate(paired) if p[1]), 0)
+    out = dict(item)
+    out["options"] = new_opts
+    out["correct_index"] = new_idx
+    return out
+
+
+def parse_quizzes_response(raw_text: str, *, shuffle: bool = True) -> list[dict]:
     """Parses LLM JSON output into normalized quiz dicts (up to 5 options each)."""
     data = _extract_json_object(raw_text)
     raw_list = data.get("quizzes")
@@ -331,15 +354,16 @@ def parse_quizzes_response(raw_text: str) -> list[dict]:
         correct_index = _parse_correct_index(item.get("correct_index"), len(opts))
         explanation = str(item.get("explanation") or "").strip()
         note_ids = _parse_int_list(item.get("note_ids"))
-        out.append(
-            {
-                "question": question,
-                "options": opts,
-                "correct_index": correct_index,
-                "explanation": explanation,
-                "note_ids": note_ids,
-            }
-        )
+        normalized = {
+            "question": question,
+            "options": opts,
+            "correct_index": correct_index,
+            "explanation": explanation,
+            "note_ids": note_ids,
+        }
+        if shuffle:
+            normalized = shuffle_quiz_options(normalized)
+        out.append(normalized)
     if not out:
         raise ValueError("No valid quiz questions found in model response.")
     return out

@@ -91,6 +91,7 @@ class TestQuizModule(unittest.TestCase):
 
         sys_en = quiz.build_system_prompt("", language="en")
         self.assertIn("English", sys_en)
+        self.assertIn("NEVER refer to options by letter", sys_en)
         sys_auto = quiz.build_system_prompt("", language="auto")
         self.assertIn("same language", sys_auto)
 
@@ -114,12 +115,41 @@ class TestQuizModule(unittest.TestCase):
           ]
         }
         ```"""
-        parsed = quiz.parse_quizzes_response(fenced)
+        parsed = quiz.parse_quizzes_response(fenced, shuffle=False)
         self.assertEqual(len(parsed), 1)
         q = parsed[0]
         self.assertEqual(q["correct_index"], 2)
         self.assertEqual(q["options"], ["Metoprolol", "Digoxin", "Furosemide", "Morphine", "Amlodipine"])
         self.assertEqual(q["note_ids"], [101, 102])
+
+        # With default shuffle=True, correct option text stays pointed to by correct_index
+        parsed_shuffled = quiz.parse_quizzes_response(fenced)
+        qs = parsed_shuffled[0]
+        self.assertEqual(qs["options"][qs["correct_index"]], "Furosemide")
+        self.assertEqual(sorted(qs["options"]), sorted(["Metoprolol", "Digoxin", "Furosemide", "Morphine", "Amlodipine"]))
+
+    def test_shuffle_quiz_options_preserves_answer_and_varies_index(self):
+        import random
+
+        orig = {
+            "id": "q_bias",
+            "question": "Which agent blocks NKCC2?",
+            "options": ["Furosemide", "Metoprolol", "Lisinopril", "Amlodipine", "Spironolactone"],
+            "correct_index": 0,
+            "explanation": "Furosemide inhibits NKCC2.",
+            "note_ids": [55],
+        }
+        rng = random.Random(42)
+        seen_indices = set()
+        for _ in range(30):
+            shuffled = quiz.shuffle_quiz_options(orig, rng=rng)
+            self.assertEqual(shuffled["options"][shuffled["correct_index"]], "Furosemide")
+            self.assertEqual(sorted(shuffled["options"]), sorted(orig["options"]))
+            seen_indices.add(shuffled["correct_index"])
+        # Original dict must remain untouched
+        self.assertEqual(orig["correct_index"], 0)
+        self.assertEqual(orig["options"][0], "Furosemide")
+        self.assertGreater(len(seen_indices), 1)
 
     def test_verify_and_repair_note_ids(self):
         notes = [

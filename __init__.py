@@ -1119,7 +1119,7 @@ class Pomodoro:
         gen_id = self.quiz_gen_id
         self.quiz_open = True
         self.quiz_error = ""
-        self.quiz_items = recycled
+        self.quiz_items = [quiz.shuffle_quiz_options(q) for q in recycled]
         self.quiz_index = 0
         self.quiz_answers = {}
         self.quiz_completed = False

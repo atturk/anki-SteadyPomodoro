@@ -486,6 +486,13 @@ def main() -> int:
             pomo.start_quiz(session_nums=[4], force_new=False)
             assert len(generated_batches) == 1, "Recycled quiz should skip LLM call when covering target"
             assert pomo.running is False
+            rec_cur = pomo.payload()["quiz"]["current"]
+            assert rec_cur["options"][rec_cur["correct_index"]] == "A"
+            assert sorted(rec_cur["options"]) == ["A", "B", "C", "D", "E"]
+            # Original stored item in bank keeps its structure while display copy was shuffled cleanly
+            assert pomo.quiz_bank.get(rec_cur["id"])["correct_index"] == 0
+            pomo.answer_quiz(rec_cur["id"], rec_cur["correct_index"])
+            assert pomo.quiz_bank.get(rec_cur["id"])["status"] == "correct"
             pomo.close_quiz()
             assert pomo.running is True, "Closing quiz with X must resume break timer"
 
