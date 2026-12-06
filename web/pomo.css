@@ -6,6 +6,8 @@
   --sp-focus: #6d7c91;          /* slate */
   --sp-rest: #7d9a84;           /* sage */
   --sp-overtime: #c4705a;       /* clay rose */
+  --sp-paused: #b88418;         /* warm amber */
+  --sp-quiz-green: #4d8257;     /* forest sage */
   --sp-veil: rgba(248, 249, 250, 0.93);
   --sp-hover-bg: rgba(255, 255, 255, 0.72);
   --sp-hover-edge: rgba(46, 51, 56, 0.08);
@@ -25,11 +27,15 @@
   --sp-track: rgba(228, 230, 233, 0.06);
   --sp-focus: #93a2b8;
   --sp-rest: #98b59f;
+  --sp-paused: #e5b84b;
+  --sp-quiz-green: #7ec48a;
   --sp-veil: rgba(34, 36, 39, 0.94);
   --sp-hover-bg: rgba(44, 46, 50, 0.78);
   --sp-hover-edge: rgba(228, 230, 233, 0.08);
 }
 #sp-root.sp-rest { --sp-accent: var(--sp-rest); }
+#sp-root:not(.sp-in-review) #sp-pill,
+#sp-root:not(.sp-in-review) #sp-thread { display: none; }
 #sp-root, #sp-root * { box-sizing: border-box; }
 
 /* ---------- progress thread ---------- */
@@ -258,11 +264,55 @@
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
   color: var(--sp-ink);
-  transition: color 0.38s ease;
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 0;
+  transition: color 0.32s ease, gap 0.32s cubic-bezier(0.22, 1, 0.36, 1);
 }
 #sp-break-time-wrap {
   position: relative;
   display: inline-block;
+}
+#sp-break-digits {
+  transition: color 0.32s ease, opacity 0.25s ease;
+}
+#sp-quiz-elapsed {
+  display: inline-block;
+  max-width: 0;
+  opacity: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 0.4em;
+  font-weight: 450;
+  letter-spacing: -0.01em;
+  color: var(--sp-quiz-green);
+  transform: translateX(-6px);
+  transition:
+    max-width 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.26s ease,
+    transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+#sp-root.sp-quiz-timer-on #sp-break-time {
+  gap: 14px;
+}
+#sp-root.sp-quiz-timer-on #sp-break-digits {
+  color: var(--sp-paused);
+  opacity: 0.9;
+}
+#sp-root.sp-quiz-timer-on #sp-quiz-elapsed {
+  max-width: 240px;
+  opacity: 1;
+  transform: translateX(0);
+}
+@keyframes sp-paused-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.34; }
+}
+#sp-root.sp-break-paused #sp-break-digits {
+  color: var(--sp-paused);
+  animation: sp-paused-pulse 1.55s ease-in-out infinite;
 }
 #sp-break-plus {
   position: absolute;
@@ -423,8 +473,10 @@
 #sp-st-legend, #sp-st-today, #sp-st-empty { font-size: 11px; color: var(--sp-soft); }
 #sp-st-today { margin-top: 4px; opacity: 0.85; }
 #sp-st-today:empty { display: none; }
-#sp-st-left { margin-top: 4px; font-size: 12px; font-weight: 500; color: var(--sp-ink); opacity: 0.78; }
+#sp-st-left { margin-top: 4px; font-size: 12px; font-weight: 500; color: var(--sp-ink); }
 #sp-st-left:empty { display: none; }
+#sp-st-left .sp-left-base { opacity: 0.74; }
+#sp-st-left .sp-eta { opacity: 1; font-weight: 600; color: var(--sp-ink); }
 #sp-st-progress { display: none; margin-top: 10px; text-align: left; }
 .sp-prog-head {
   display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
@@ -480,6 +532,27 @@
 #sp-st-chart .sp-chart-col.sp-col-long .sp-chart-num,
 #sp-st-chart .sp-chart-col.sp-col-selected .sp-chart-num {
   fill: var(--sp-ink); font-weight: 600;
+}
+#sp-st-breaks-box {
+  display: none;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--sp-hover-edge);
+  text-align: left;
+}
+#sp-breaks-title { font-size: 11px; color: var(--sp-soft); white-space: nowrap; }
+#sp-breaks-hover {
+  font-size: 11px; color: var(--sp-ink); opacity: 0.85;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+#sp-st-breaks-chart { width: 100%; }
+#sp-st-breaks-chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+#sp-st-breaks-chart .sp-brk-col { cursor: default; transition: opacity 0.14s ease; }
+#sp-st-breaks-chart.sp-hovering .sp-brk-col:not(.sp-col-active) { opacity: 0.4; }
+#sp-st-breaks-chart .sp-brk-num {
+  font-size: 8px; fill: var(--sp-soft); text-anchor: middle;
+  font-variant-numeric: tabular-nums;
 }
 #sp-st-empty { display: none; }
 #sp-stats.sp-st-none .sp-stat-row, #sp-stats.sp-st-none .sp-st-split { display: none; }

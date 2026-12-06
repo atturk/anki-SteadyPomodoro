@@ -244,6 +244,54 @@ class TestQuizModule(unittest.TestCase):
         st2.undo()
         self.assertEqual(st2.note_ids, [])
 
+    def test_finish_line_deck_eta_and_quiz_avg(self):
+        from datetime import datetime
+
+        class EtaDB:
+            def first(self, sql, *args):
+                if "from revlog r join cards c" in sql:
+                    # 20 reviews today in current deck averaging 10s each
+                    return (20, 200000)
+                return (3, 1, 5000)
+
+        class EtaDecks:
+            def current(self):
+                return {"id": 42}
+
+            def deck_and_child_ids(self, did):
+                return [42, 43]
+
+        class EtaSched:
+            day_cutoff = 1900000000
+
+            def counts(self):
+                return (10, 0, 30)  # 40 cards remaining -> 2 sessions at 20 cards/session
+
+        col = type("EtaCol", (), {"db": EtaDB(), "decks": EtaDecks(), "sched": EtaSched()})()
+        ref = datetime(2026, 12, 6, 15, 0, 0)
+        # completed=3, cycle=4 -> next completed+1 = 4 -> 1 long break (900s) + avg_quiz (120s)
+        # Plus current break remaining 60s + focus 40 * 10s = 400s
+        # Total = 400 + 60 + (900 + 120) = 1480s = 24m 40s -> ~15:24 (rounded 25m)
+        res = stats.finish_line(
+            col,
+            {"per_card": 5},
+            1500.0,
+            card_mode=True,
+            card_target=20,
+            completed=3,
+            cycle=4,
+            short_break_sec=300.0,
+            long_break_sec=900.0,
+            current_break_remaining=60.0,
+            avg_quiz_sec_today=120.0,
+            now=ref,
+        )
+        self.assertEqual(res["left"], 40)
+        self.assertEqual(res["sessions_left"], 2)
+        self.assertEqual(res["deck_per_card"], 10.0)
+        self.assertEqual(res["eta_time"], "15:24")
+        self.assertEqual(res["eta_minutes"], 25)
+
 
 if __name__ == "__main__":
     unittest.main()

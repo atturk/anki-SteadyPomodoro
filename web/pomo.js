@@ -8,10 +8,12 @@
   var mutedPhase = "";
   var endAt = 0;
   var expiredStart = 0;
+  var quizElapsedStart = 0;
   var prayerEnd = 0;
   var lastPrayerText = "";
   var lastText = "";
   var lastBreakText = "";
+  var lastQuizElapsedText = "";
   var pulseTimer = null;
   var pulseState = null; // { color, target }
   var drag = null;
@@ -95,6 +97,15 @@
       frac = clamp(frac, 0, 1);
       $("sp-thread-fill").style.transform = "scaleX(" + frac.toFixed(4) + ")";
     }
+    var qEl = $("sp-quiz-elapsed");
+    if (qEl && state.quiz_timer_visible) {
+      var qSec = Math.max(0, (performance.now() - quizElapsedStart) / 1000);
+      var qText = "+" + fmtFloor(qSec);
+      if (qText !== lastQuizElapsedText) {
+        qEl.textContent = qText;
+        lastQuizElapsedText = qText;
+      }
+    }
     var pr = state.prayer;
     if (pr && pr.active) {
       var ptext = fmt(Math.max(0, (prayerEnd - performance.now()) / 1000));
@@ -138,6 +149,7 @@
       s.mode === "focus" ? "sp-focus" : "sp-rest",
     ];
     if (isCardFocus) cls.push("sp-card-mode");
+    if (s.in_review !== false) cls.push("sp-in-review");
     if (s.night) cls.push("sp-night");
     if (!s.show_time) cls.push("sp-no-time");
     if (!s.show_thread) cls.push("sp-no-thread");
@@ -146,6 +158,8 @@
     if (drag && drag.moved) cls.push("sp-dragging");
     if (s.break_screen && s.mode !== "focus") cls.push("sp-cover");
     if (s.tolerance && s.mode !== "focus") cls.push("sp-tolerance");
+    if (s.break_paused_manual && s.mode !== "focus") cls.push("sp-break-paused");
+    if (s.quiz_timer_visible && s.mode !== "focus") cls.push("sp-quiz-timer-on");
     if (s.expired && s.mode !== "focus") {
       cls.push("sp-expired");
       cls.push(s.expired_mode === "stopwatch" ? "sp-expired-stopwatch" : "sp-expired-blink");
@@ -210,7 +224,7 @@
     $("sp-break-hint").className = "sp-hint" + (m.kind ? " sp-msg-" + m.kind : "");
     $("sp-msg-nav").style.display = m.kind ? "" : "none";
     $("sp-msg-prev").classList.toggle("sp-off", !m.can_prev);
-    showStats(s.stats, s.today_log);
+    showStats(s.stats, s.today_log, s.today_breaks);
     var covered = s.break_screen && s.mode !== "focus" && !(pr && pr.active);
     var quizOpen = !!(s.quiz && s.quiz.open);
     root.classList.toggle("sp-has-game", !!s.game_on && !quizOpen);
@@ -225,7 +239,7 @@
     if (window.SteadySound) SteadySound.update({ kind: snd.kind, volume: snd.volume, play: soundOn && !muted });
   }
 
-  function showStats(st, todayLog) {
+  function showStats(st, todayLog, todayBreaks) {
     var box = $("sp-stats");
     if (!box) return;
     box.style.display = st ? "" : "none";
@@ -253,16 +267,31 @@
       if (st.today_retention != null) today += " \u00b7 " + st.today_retention + "% retention";
     }
     $("sp-st-today").textContent = today;
-    var left = "";
-    if (st.left === 0) left = "Nothing left in this deck today";
-    else if (st.left) {
-      left = st.left + (st.left === 1 ? " card" : " cards") + " left";
+    var leftEl = $("sp-st-left");
+    leftEl.innerHTML = "";
+    if (st.left === 0) {
+      var doneSpan = document.createElement("span");
+      doneSpan.className = "sp-left-base";
+      doneSpan.textContent = "Nothing left in this deck today";
+      leftEl.appendChild(doneSpan);
+    } else if (st.left) {
+      var baseTxt = st.left + (st.left === 1 ? " card" : " cards") + " left";
       if (st.sessions_left) {
-        left += " \u00b7 about " + st.sessions_left + " more " + (st.sessions_left === 1 ? "session" : "sessions");
+        baseTxt += " \u00b7 about " + st.sessions_left + " more " + (st.sessions_left === 1 ? "session" : "sessions");
+      }
+      var baseSpan = document.createElement("span");
+      baseSpan.className = "sp-left-base";
+      baseSpan.textContent = baseTxt;
+      leftEl.appendChild(baseSpan);
+      if (st.eta_time) {
+        var etaSpan = document.createElement("span");
+        etaSpan.className = "sp-eta";
+        etaSpan.textContent = " \u00b7 finish ~" + st.eta_time;
+        leftEl.appendChild(etaSpan);
       }
     }
-    $("sp-st-left").textContent = left;
     renderProgressChart(st, todayLog);
+    renderBreakPunctuality(todayBreaks);
   }
 
   function svgEl(tag, attrs) {
@@ -549,6 +578,128 @@
     chartHost.appendChild(svg);
   }
 
+  function renderBreakPunctuality(todayBreaks) {
+    var box = $("sp-st-breaks-box");
+    var host = $("sp-st-breaks-chart");
+    var hoverEl = $("sp-breaks-hover");
+    var titleEl = $("sp-breaks-title");
+    if (!box || !host) return;
+
+    host.innerHTML = "";
+    host.classList.remove("sp-hovering");
+    var items = Array.isArray(todayBreaks) ? todayBreaks : [];
+    if (!items.length) {
+      box.style.display = "none";
+      return;
+    }
+    box.style.display = "block";
+    var n = items.length;
+    if (titleEl) titleEl.textContent = "Today's breaks (" + n + ")";
+
+    var onTime = 0;
+    var sumDelta = 0;
+    var maxAbs = 30;
+    for (var i = 0; i < n; i++) {
+      var d = Number(items[i].delta_sec || 0);
+      if (d <= 0) onTime++;
+      sumDelta += d;
+      if (Math.abs(d) > maxAbs) maxAbs = Math.abs(d);
+    }
+    maxAbs = Math.min(300, Math.max(45, maxAbs));
+    var avgD = Math.round(sumDelta / n);
+    var avgFmt = avgD === 0 ? "0s" : ((avgD > 0 ? "+" : "-") + Math.abs(avgD) + "s");
+    var defaultReadout = "On time " + onTime + "/" + n + " \u00b7 avg " + avgFmt;
+    if (hoverEl) hoverEl.textContent = defaultReadout;
+
+    function fmtDelta(sec) {
+      var s = Math.round(Number(sec || 0));
+      if (s === 0) return "0:00";
+      var sign = s > 0 ? "+" : "-";
+      var a = Math.abs(s);
+      return sign + Math.floor(a / 60) + ":" + (a % 60 < 10 ? "0" : "") + (a % 60);
+    }
+
+    function fmtEntry(b) {
+      var line = "#" + b.num + " \u00b7 " + fmtFloor(b.target_sec || 0) + " \u2192 " +
+        fmtFloor(b.actual_sec || 0) + " (" + fmtDelta(b.delta_sec || 0) + ")";
+      if (b.quiz_sec > 0) line += " \u00b7 quiz " + fmtFloor(b.quiz_sec);
+      return line;
+    }
+
+    var W = 236, H = 46;
+    var zeroY = 20;
+    var upMax = 16, downMax = 14;
+    var padX = 4;
+    var usableW = W - padX * 2;
+    var gap = n > 10 ? 3 : 5;
+    var bw = Math.min(18, Math.max(7, (usableW - gap * Math.max(0, n - 1)) / n));
+    var groupW = n * bw + Math.max(0, n - 1) * gap;
+    var startX = Math.max(padX, (W - groupW) / 2);
+
+    var svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Break punctuality chart" });
+    svg.appendChild(svgEl("line", {
+      x1: padX, y1: zeroY, x2: W - padX, y2: zeroY,
+      stroke: "var(--sp-hover-edge)", "stroke-width": "1", "stroke-dasharray": "2 2"
+    }));
+
+    for (var j = 0; j < n; j++) {
+      (function (b, idx) {
+        var bx = startX + idx * (bw + gap);
+        var cx = bx + bw / 2;
+        var dSec = Number(b.delta_sec || 0);
+        var colG = svgEl("g", { "class": "sp-brk-col" });
+
+        var color = "#6f9a6f";
+        if (dSec > 60) color = "#c4705a";
+        else if (dSec > 0) color = "#c9a24d";
+
+        if (dSec > 0) {
+          var bh = Math.max(3, Math.round(Math.min(1, dSec / maxAbs) * upMax));
+          colG.appendChild(svgEl("rect", {
+            x: bx.toFixed(1), y: (zeroY - bh).toFixed(1),
+            width: bw.toFixed(1), height: bh, rx: 2, fill: color
+          }));
+        } else {
+          var bhDown = Math.max(4, Math.round(Math.min(1, Math.abs(dSec) / maxAbs) * downMax));
+          colG.appendChild(svgEl("rect", {
+            x: bx.toFixed(1), y: zeroY,
+            width: bw.toFixed(1), height: bhDown, rx: 2, fill: color
+          }));
+        }
+
+        if (b.quiz_sec > 0) {
+          colG.appendChild(svgEl("circle", {
+            cx: cx.toFixed(1), cy: zeroY, r: "2",
+            fill: "var(--sp-quiz-green)"
+          }));
+        }
+
+        var numTxt = svgEl("text", { x: cx.toFixed(1), y: H - 2, "class": "sp-brk-num" });
+        numTxt.textContent = String(b.num);
+        colG.appendChild(numTxt);
+
+        colG.appendChild(svgEl("rect", {
+          x: (bx - 2).toFixed(1), y: 0, width: (bw + 4).toFixed(1), height: H, fill: "transparent"
+        }));
+
+        colG.addEventListener("mouseenter", function () {
+          host.classList.add("sp-hovering");
+          colG.classList.add("sp-col-active");
+          if (hoverEl) hoverEl.textContent = fmtEntry(b);
+        });
+        colG.addEventListener("mouseleave", function () {
+          host.classList.remove("sp-hovering");
+          colG.classList.remove("sp-col-active");
+          if (hoverEl) hoverEl.textContent = defaultReadout;
+        });
+
+        svg.appendChild(colG);
+      })(items[j], j);
+    }
+
+    host.appendChild(svg);
+  }
+
   function getSelectedNums(logItems) {
     var out = [];
     var items = Array.isArray(logItems) ? logItems : (state && state.today_log ? state.today_log : []);
@@ -683,10 +834,12 @@
     if (s.expired) {
       expiredStart = performance.now() - (s.expired_elapsed || 0) * 1000;
     }
+    quizElapsedStart = performance.now() - ((s.quiz_elapsed || 0) * 1000);
     if (s.prayer && s.prayer.active) prayerEnd = performance.now() + s.prayer.remaining * 1000;
     applyLook();
     lastText = "";
     lastBreakText = "";
+    lastQuizElapsedText = "";
     lastPrayerText = "";
     render();
   }
@@ -778,7 +931,12 @@
       e.stopPropagation();
       return;
     }
-    // After tolerance window: allow break games input if not in expired overtime
+    // After tolerance window: allow 'd'/'D' to exit to Decks, and allow break games input
+    if ((e.key === "d" || e.key === "D") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (!e.target || (e.target.tagName !== "INPUT" && e.target.tagName !== "TEXTAREA")) {
+        return;
+      }
+    }
     if (e.target && e.target.id === "sp-g-keys" && !state.expired && !e.metaKey && !e.ctrlKey) {
       return;
     }
@@ -836,7 +994,7 @@
       if (state && state.expired && state.mode !== "focus" && e.target.closest("#sp-break")) {
         var quizOpen = !!(state.quiz && state.quiz.open);
         if (quizOpen || e.target.closest("#sp-quiz-panel") || e.target.closest("#sp-st-chart-box") ||
-            e.target.closest("#sp-msg-nav") || e.target.closest("#sp-break-quiz")) {
+            e.target.closest("#sp-st-breaks-box") || e.target.closest("#sp-msg-nav") || e.target.closest("#sp-break-quiz")) {
           // Do not dismiss expired break when interacting with Quiz or chart selection.
           var cmdInExpired = e.target.closest("[data-cmd]");
           if (cmdInExpired && cmdInExpired.dataset.cmd !== "toggle" && cmdInExpired.dataset.cmd !== "skip") {

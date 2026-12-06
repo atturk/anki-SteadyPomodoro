@@ -59,6 +59,15 @@ from aqt.qt import (
 from aqt.reviewer import Reviewer
 from aqt.utils import showInfo, tooltip
 
+try:
+    from aqt.overview import Overview
+except ImportError:
+    Overview = ()  # type: ignore[assignment]
+try:
+    from aqt.deckbrowser import DeckBrowser
+except ImportError:
+    DeckBrowser = ()  # type: ignore[assignment]
+
 from . import coach
 from . import messages
 from . import prayer_times as pt
@@ -564,8 +573,20 @@ class Pomodoro:
 
         # Daily persistent state & log
         self.today_log: list[dict] = []
+        self.today_breaks: list[dict] = []
         self._loaded_day: str = ""
         self._focus_started_at: float = time.time()
+
+        # Break screen visibility & background break/quiz/pause timing
+        self.break_screen_hidden: bool = False
+        self.break_started_wall: float = 0.0
+        self.break_target_sec: int = 0
+        self.break_paused_sec: float = 0.0
+        self._break_pause_started_at: float = 0.0
+        self.break_manually_paused: bool = False
+        self.break_quiz_sec: float = 0.0
+        self._break_quiz_started_at: float = 0.0
+        self._quiz_timer_visible: bool = False
 
         # Break Qbank quiz state & persistent registry
         self.quiz_bank = quiz.QuizBank(QUIZ_BANK_FILE)
@@ -608,6 +629,8 @@ class Pomodoro:
             self.session.from_dict(data.get("session_stats") or {})
             raw_log = data.get("today_log")
             self.today_log = list(raw_log) if isinstance(raw_log, list) else []
+            raw_breaks = data.get("today_breaks")
+            self.today_breaks = list(raw_breaks) if isinstance(raw_breaks, list) else []
             try:
                 self._focus_started_at = float(data.get("focus_started_at") or time.time())
             except (TypeError, ValueError):
@@ -628,6 +651,7 @@ class Pomodoro:
             self.cards_done = 0
             self.session.reset()
             self.today_log = []
+            self.today_breaks = []
             self._focus_started_at = time.time()
             if self.mode == FOCUS and not self.running:
                 self.total = self.length(FOCUS)
@@ -642,6 +666,7 @@ class Pomodoro:
             self.cards_done = 0
             self.session.reset()
             self.today_log = []
+            self.today_breaks = []
             self._focus_started_at = time.time()
             if self.mode == FOCUS and not self.running:
                 self.total = self.length(FOCUS)
@@ -664,6 +689,7 @@ class Pomodoro:
             "focus_started_at": self._focus_started_at,
             "session_stats": self.session.to_dict() if self.mode == FOCUS else {},
             "today_log": list(self.today_log),
+            "today_breaks": list(self.today_breaks),
         }
         try:
             os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
@@ -676,8 +702,91 @@ class Pomodoro:
 
     def clear_today_log(self) -> None:
         self.today_log = []
+        self.today_breaks = []
         self.save_state()
         self.push()
+
+    def toggle_break_screen(self) -> None:
+        if self.mode == FOCUS or _praying():
+            return
+        self.break_screen_hidden = not self.break_screen_hidden
+        self.push()
+
+    def _begin_break_tracking(self, target_sec: float) -> None:
+        self.break_screen_hidden = False
+        self.break_started_wall = time.time()
+        self.break_target_sec = max(1, int(round(target_sec)))
+        self.break_paused_sec = 0.0
+        self._break_pause_started_at = 0.0
+        self.break_manually_paused = False
+        self.break_quiz_sec = 0.0
+        self._break_quiz_started_at = 0.0
+        self._quiz_timer_visible = False
+
+    def _reset_break_tracking(self) -> None:
+        self.break_screen_hidden = False
+        self.break_started_wall = 0.0
+        self.break_target_sec = 0
+        self.break_paused_sec = 0.0
+        self._break_pause_started_at = 0.0
+        self.break_manually_paused = False
+        self.break_quiz_sec = 0.0
+        self._break_quiz_started_at = 0.0
+        self._quiz_timer_visible = False
+
+    def _flush_break_pause(self, now: float | None = None) -> None:
+        if self._break_pause_started_at > 0:
+            t = time.time() if now is None else now
+            self.break_paused_sec += max(0.0, t - self._break_pause_started_at)
+            self._break_pause_started_at = 0.0
+
+    def _flush_break_quiz(self, now: float | None = None) -> None:
+        if self._break_quiz_started_at > 0:
+            t = time.time() if now is None else now
+            self.break_quiz_sec += max(0.0, t - self._break_quiz_started_at)
+            self._break_quiz_started_at = 0.0
+
+    def current_quiz_elapsed_sec(self, now: float | None = None) -> float:
+        t = time.time() if now is None else now
+        extra = max(0.0, t - self._break_quiz_started_at) if self._break_quiz_started_at > 0 else 0.0
+        return self.break_quiz_sec + extra
+
+    def avg_quiz_sec_today(self) -> float:
+        if not self.today_breaks:
+            return 0.0
+        total_q = sum(max(0, int(b.get("quiz_sec") or 0)) for b in self.today_breaks)
+        return total_q / float(len(self.today_breaks))
+
+    def _record_finished_break(self, kind: str) -> None:
+        if self.break_started_wall <= 0:
+            self._reset_break_tracking()
+            return
+        now = time.time()
+        self._flush_break_pause(now)
+        self._flush_break_quiz(now)
+        actual = max(0, int(round(now - self.break_started_wall)))
+        paused = max(0, int(round(self.break_paused_sec)))
+        quiz_s = max(0, int(round(self.break_quiz_sec)))
+        target = max(1, int(self.break_target_sec or self.length(kind)))
+        if actual >= 2:
+            non_quiz = max(0, actual - quiz_s)
+            delta = non_quiz - target
+            num = int(self.today_log[-1]["num"]) if self.today_log else (len(self.today_breaks) + 1)
+            self.today_breaks.append(
+                {
+                    "num": num,
+                    "kind": kind if kind in (SHORT, LONG) else SHORT,
+                    "started_at": clock(datetime.fromtimestamp(self.break_started_wall)),
+                    "ended_at": clock(datetime.fromtimestamp(now)),
+                    "target_sec": target,
+                    "actual_sec": actual,
+                    "paused_sec": paused,
+                    "quiz_sec": quiz_s,
+                    "non_quiz_actual_sec": non_quiz,
+                    "delta_sec": delta,
+                }
+            )
+        self._reset_break_tracking()
 
     # ---- helpers
     @staticmethod
@@ -696,10 +805,14 @@ class Pomodoro:
         return self.remaining
 
     def is_break_covered(self, preview: dict | None = None) -> bool:
+        if _praying():
+            return True
+        if self.mode == FOCUS or self.break_screen_hidden:
+            return False
         c = conf()
         if preview:
             c.update(preview)
-        return _praying() or (self.mode != FOCUS and bool(c.get("break_screen")))
+        return bool(c.get("break_screen"))
 
     def is_tolerance_active(self) -> bool:
         return bool((self.tolerance_active or self._undo_in_flight) and self.mode != FOCUS and not _praying())
@@ -766,7 +879,17 @@ class Pomodoro:
         if by_user:
             self._end_tolerance_early()
             self.user_paused = False
+            if self.mode != FOCUS:
+                self._flush_break_pause()
+                self.break_manually_paused = False
+                if self.quiz_open:
+                    # User explicitly resumed the break timer during Quiz:
+                    # fade out green +N:NN, return timer to center, keep quiz_sec counting in background.
+                    self._quiz_timer_visible = False
+                    self._quiz_paused_timer = False
         if self.running:
+            if by_user and self.mode != FOCUS:
+                self.push()
             return
         if self.mode == FOCUS and self.remaining >= self.total - 0.5 and self.cards_done == 0:
             self._focus_started_at = time.time()
@@ -830,7 +953,14 @@ class Pomodoro:
                 tooltip(f"+{extra // 60} min added to this session", period=2200)
         if by_user:
             self.user_paused = True
+            if self.mode != FOCUS:
+                self.break_manually_paused = True
+                self._quiz_timer_visible = False
+                if self._break_pause_started_at <= 0:
+                    self._break_pause_started_at = time.time()
         if not self.running:
+            if by_user and self.mode != FOCUS:
+                self.push()
             return
         self.remaining = self.left()
         self.running = False
@@ -873,6 +1003,10 @@ class Pomodoro:
     def _pause_for_quiz(self) -> None:
         if self.mode == FOCUS or self.break_expired:
             return
+        if self._break_quiz_started_at <= 0:
+            self._break_quiz_started_at = time.time()
+        self._flush_break_pause()
+        self.break_manually_paused = False
         if self.tolerance_active:
             was_auto = bool(self._tolerance_auto_start)
             self._end_tolerance_early()
@@ -883,11 +1017,19 @@ class Pomodoro:
                 self._quiz_paused_timer = True
             else:
                 self._quiz_paused_timer = was_auto
+            self._quiz_timer_visible = True
         elif self.running:
             self.pause(by_user=False)
             self._quiz_paused_timer = True
+            self._quiz_timer_visible = True
+        elif self.user_paused or not self.running:
+            # Even if break hadn't started yet (or was paused), starting quiz shows green quiz counter.
+            self._quiz_timer_visible = True
 
     def _resume_from_quiz(self) -> None:
+        self._flush_break_quiz()
+        self._quiz_timer_visible = False
+        self.break_manually_paused = False
         should_resume = self._quiz_paused_timer
         self._quiz_paused_timer = False
         if should_resume and self.mode != FOCUS and not self.break_expired and not self.running:
@@ -921,7 +1063,7 @@ class Pomodoro:
 
     def start_quiz(self, session_nums: list[int] | None = None, force_new: bool = False) -> None:
         c = conf()
-        if not c.get("quiz_enabled") or self.mode == FOCUS or _praying() or not c.get("break_screen"):
+        if not c.get("quiz_enabled") or self.mode == FOCUS or _praying() or not c.get("break_screen") or self.break_screen_hidden:
             return
         if force_new and session_nums is None:
             session_nums = self._quiz_last_session_nums
@@ -1195,6 +1337,8 @@ class Pomodoro:
             return
         self._pending_natural_break = False
         self._end_tolerance_early()
+        self._reset_quiz_state()
+        self._reset_break_tracking()
         self.break_expired = False
         self.expired_at = 0.0
         self.cancel_post_break_telegram()
@@ -1243,6 +1387,7 @@ class Pomodoro:
         self.tolerance_active = False
         self._undo_in_flight = False
         self._reset_quiz_state()
+        self._reset_break_tracking()
         self.break_expired = False
         self.expired_at = 0.0
         self.running = False
@@ -1279,10 +1424,12 @@ class Pomodoro:
         """Called when the user clicks anywhere on the expired break screen (blinking 0:00 or stopwatch)."""
         if self.mode == FOCUS or not self.break_expired:
             return
+        ended_kind = self.mode
         self.break_expired = False
         self.expired_at = 0.0
         self._end_tolerance_early()
         self._reset_quiz_state()
+        self._record_finished_break(ended_kind)
         self.cancel_post_break_telegram()
 
         c = conf()
@@ -1399,6 +1546,8 @@ class Pomodoro:
         self.expired_at = 0.0
         self.cancel_post_break_telegram()
         finished = self.mode
+        if finished != FOCUS:
+            self._record_finished_break(finished)
         if finished == FOCUS:
             snap = {
                 "completed": self.completed,
@@ -1457,7 +1606,9 @@ class Pomodoro:
         if nxt != FOCUS:
             self._tg_sent_this_break = set()
             self.new_message(c)
+            self._begin_break_tracking(self.length(nxt))
         else:
+            self._reset_break_tracking()
             self.cards_done = 0
             self.session.reset()  # a fresh focus session gets fresh stats
             self.coach.reset()
@@ -1609,8 +1760,18 @@ class Pomodoro:
             return None
         return getattr(mw.reviewer, "web", None)
 
+    def _active_web(self):
+        state = getattr(mw, "state", None)
+        if state == "review" and getattr(mw, "reviewer", None):
+            return getattr(mw.reviewer, "web", None)
+        if state == "overview" and getattr(mw, "overview", None):
+            return getattr(mw.overview, "web", None) or getattr(mw, "web", None)
+        if state == "deckBrowser" and getattr(mw, "deckBrowser", None):
+            return getattr(mw.deckBrowser, "web", None) or getattr(mw, "web", None)
+        return None
+
     def _eval(self, js: str) -> None:
-        web = self._reviewer_web()
+        web = self._active_web()
         if web is not None:
             web.eval(js)
 
@@ -1637,6 +1798,7 @@ class Pomodoro:
             expired_mode = self.expired_action if self.expired_action in ("blink", "stopwatch") else "stopwatch"
         return {
             "mode": self.mode,
+            "in_review": bool(getattr(mw, "state", None) == "review"),
             "card_mode": card_mode,
             "cards_done": self.cards_done,
             "card_target": card_target,
@@ -1657,8 +1819,20 @@ class Pomodoro:
             "opacity": max(5, min(100, int(c["idle_opacity"]))) / 100.0,
             "show_time": bool(c["show_time"]),
             "show_thread": bool(c["show_thread"]),
-            "break_screen": bool(c["break_screen"]),
+            "break_screen": bool(c["break_screen"]) and not self.break_screen_hidden,
             "tolerance": bool(self.is_tolerance_active()),
+            "break_paused_manual": bool(
+                self.mode != FOCUS
+                and not self.running
+                and not self.tolerance_active
+                and not self.break_expired
+                and not self._quiz_timer_visible
+                and (self.break_manually_paused or self.user_paused)
+            ),
+            "quiz_timer_visible": bool(
+                self.mode != FOCUS and self.quiz_open and self._quiz_timer_visible
+            ),
+            "quiz_elapsed": round(self.current_quiz_elapsed_sec(), 1),
             "expired": is_expired,
             "expired_mode": expired_mode,
             "expired_elapsed": round(max(0.0, time.time() - self.expired_at), 2)
@@ -1666,14 +1840,24 @@ class Pomodoro:
             else 0.0,
             "message": message,
             "stats": self.session.payload(
-                mw.col, self.length(FOCUS), card_mode=card_mode, card_target=card_target
+                mw.col,
+                self.length(FOCUS),
+                card_mode=card_mode,
+                card_target=card_target,
+                completed=self.completed,
+                cycle=max(1, int(c["sessions_before_long_break"])),
+                short_break_sec=self.length(SHORT),
+                long_break_sec=self.length(LONG),
+                current_break_remaining=self.left(),
+                avg_quiz_sec_today=self.avg_quiz_sec_today(),
             )
             if self.mode != FOCUS and c["break_stats"] and getattr(mw, "col", None)
             else None,
             "today_log": self.today_log[-16:] if self.mode != FOCUS else [],
-            "quiz_enabled": bool(c.get("quiz_enabled")) and bool(c.get("break_screen")),
+            "today_breaks": self.today_breaks[-16:] if self.mode != FOCUS else [],
+            "quiz_enabled": bool(c.get("quiz_enabled")) and bool(c.get("break_screen")) and not self.break_screen_hidden,
             "quiz": self._quiz_payload() if self.mode != FOCUS else None,
-            "game_on": bool(c["break_games"]) and bool(c["break_screen"]),
+            "game_on": bool(c["break_games"]) and bool(c["break_screen"]) and not self.break_screen_hidden,
             "night": night_mode(),
             "locked": self.mode == FOCUS and self.running and not c["allow_pause"] and not card_mode,
             "nudge": self.coach.nudge
@@ -1912,7 +2096,10 @@ guard = PrayerGuard()
 
 
 def on_webview_will_set_content(web_content, context) -> None:
-    if not isinstance(context, Reviewer):
+    targets = tuple(
+        cls for cls in (Reviewer, Overview, DeckBrowser) if isinstance(cls, type)
+    )
+    if not targets or not isinstance(context, targets):
         return
     web_content.head += f"<style>{CSS}</style>"
     saved = json.dumps(game_save).replace("</", "<\\/")
@@ -2020,10 +2207,18 @@ def on_state_change(new_state: str, old_state: str) -> None:
     _sync_reviewer_lock()
     if new_state == "review":
         guard.check()
+    if old_state == "review" and new_state == "overview" and pomo._pending_natural_break:
+        pomo._consume_pending_natural_break()
+    if new_state == "deckBrowser" and old_state != "deckBrowser" and pomo.mode != FOCUS:
+        pomo.break_screen_hidden = True
     if old_state == "review" and new_state != "review":
         c = conf()
         if not c.get("card_mode") and c["pause_when_leaving_review"] and c["allow_pause"]:
             pomo.pause()
+    if new_state in ("review", "overview", "deckBrowser") and pomo.mode != FOCUS:
+        QTimer.singleShot(80, pomo.push)
+    else:
+        _refresh_menu()
 
 
 def on_theme_change() -> None:
@@ -2172,6 +2367,14 @@ def _refresh_menu(preview: dict | None = None) -> None:
         left = int(pomo.left())
         label = "Pause" if pomo.running else "Start"
         act.setText(f"{label}  ({PHASE_NAMES[pomo.mode]} {left // 60}:{left % 60:02d})")
+    bs_act = _menu_actions.get("break_screen")
+    if bs_act is not None:
+        if pomo.mode == FOCUS or not c.get("break_screen"):
+            bs_act.setEnabled(False)
+            bs_act.setText("Show break screen")
+        else:
+            bs_act.setEnabled(True)
+            bs_act.setText("Show break screen" if pomo.break_screen_hidden else "Hide break screen")
 
 
 def show_prayer_times() -> None:
@@ -2187,6 +2390,10 @@ def setup_menu() -> None:
     toggle.setShortcut(QKeySequence(conf()["shortcut"]))
     toggle.triggered.connect(pomo.toggle)
     menu.addAction(toggle)
+
+    break_toggle = QAction("Show break screen", mw)
+    break_toggle.triggered.connect(pomo.toggle_break_screen)
+    menu.addAction(break_toggle)
 
     restart = QAction("Restart this phase", mw)
     restart.triggered.connect(pomo.restart_phase)
@@ -2218,7 +2425,7 @@ def setup_menu() -> None:
     menu.addAction(settings)
 
     menu.aboutToShow.connect(_refresh_menu)
-    _menu_actions.update(toggle=toggle, prayers=prayers)
+    _menu_actions.update(toggle=toggle, break_screen=break_toggle, prayers=prayers)
     _refresh_menu()
     # Delay initial menubar counter creation slightly so other addons (like AnkiHub) finish adding their menus first.
     QTimer.singleShot(1500, _refresh_menu)
@@ -3931,7 +4138,7 @@ class SettingsDialog(QDialog):
         self.log_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.log_table.verticalHeader().setVisible(False)
         self.log_table.setShowGrid(False)
-        self.log_table.setMinimumHeight(230)
+        self.log_table.setMinimumHeight(150)
         hdr = self.log_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -3951,6 +4158,31 @@ class SettingsDialog(QDialog):
 
         self.log_detail_label = _note_label()
         outer.addWidget(self.log_detail_label)
+
+        outer.addWidget(_section_heading("Break punctuality today", top_margin=4))
+        self.breaks_summary_label = _note_label()
+        outer.addWidget(self.breaks_summary_label)
+
+        self.breaks_table = QTableWidget(0, 6)
+        self.breaks_table.setHorizontalHeaderLabels(
+            ["#", "Kind", "Target", "Actual", "Quiz / Paused", "Delta"]
+        )
+        self.breaks_table.setAlternatingRowColors(True)
+        self.breaks_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.breaks_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.breaks_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.breaks_table.verticalHeader().setVisible(False)
+        self.breaks_table.setShowGrid(False)
+        self.breaks_table.setMinimumHeight(110)
+        bhdr = self.breaks_table.horizontalHeader()
+        bhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        bhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        bhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        bhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        bhdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        bhdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        bhdr.setStretchLastSection(False)
+        outer.addWidget(self.breaks_table, 1)
 
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 2, 0, 0)
@@ -4047,6 +4279,58 @@ class SettingsDialog(QDialog):
         if has_rows:
             self.log_table.selectRow(len(log) - 1)
         self._update_log_detail()
+
+        breaks = list(pomo.today_breaks)
+        self.breaks_table.setRowCount(len(breaks))
+        has_breaks = len(breaks) > 0
+        self.breaks_table.setVisible(has_breaks)
+        self.log_clear_btn.setEnabled(has_rows or has_breaks)
+        if not has_breaks:
+            self.breaks_summary_label.setText(
+                "No completed breaks logged yet today. Real break duration, pauses, and quiz time appear here."
+            )
+        else:
+            on_time = sum(1 for b in breaks if int(b.get("delta_sec") or 0) <= 0)
+            avg_delta = round(sum(int(b.get("delta_sec") or 0) for b in breaks) / len(breaks))
+            avg_quiz = round(sum(int(b.get("quiz_sec") or 0) for b in breaks) / len(breaks))
+            d_sign = "+" if avg_delta > 0 else ""
+            quiz_part = f" · avg quiz {avg_quiz // 60}:{avg_quiz % 60:02d}" if avg_quiz > 0 else ""
+            self.breaks_summary_label.setText(
+                f"On time {on_time}/{len(breaks)} · avg delta {d_sign}{avg_delta}s{quiz_part}"
+            )
+            for row, b in enumerate(breaks):
+                num_txt = f"#{int(b.get('num') or row + 1)}"
+                kind_txt = "Long" if b.get("kind") == LONG else "Short"
+                t_sec = int(b.get("target_sec") or 0)
+                a_sec = int(b.get("actual_sec") or 0)
+                q_sec = int(b.get("quiz_sec") or 0)
+                p_sec = int(b.get("paused_sec") or 0)
+                d_sec = int(b.get("delta_sec") or 0)
+                tgt_txt = f"{t_sec // 60}:{t_sec % 60:02d}"
+                act_txt = f"{a_sec // 60}:{a_sec % 60:02d}"
+                qp_parts = []
+                if q_sec > 0:
+                    qp_parts.append(f"quiz {q_sec // 60}:{q_sec % 60:02d}")
+                if p_sec > 0:
+                    qp_parts.append(f"paused {p_sec // 60}:{p_sec % 60:02d}")
+                qp_txt = " · ".join(qp_parts) if qp_parts else "–"
+                abs_d = abs(d_sec)
+                d_txt = (
+                    "0:00"
+                    if d_sec == 0
+                    else (f"{'+' if d_sec > 0 else '-'}{abs_d // 60}:{abs_d % 60:02d}")
+                )
+                for col, text in enumerate((num_txt, kind_txt, tgt_txt, act_txt, qp_txt, d_txt)):
+                    item = QTableWidgetItem(text)
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if col == 5:
+                        if d_sec <= 0:
+                            item.setForeground(QColor("#4d8257"))
+                        elif d_sec <= 60:
+                            item.setForeground(QColor("#b88418"))
+                        else:
+                            item.setForeground(QColor("#c4705a"))
+                    self.breaks_table.setItem(row, col, item)
 
     def _update_log_detail(self, *_args) -> None:
         if not hasattr(self, "log_detail_label"):
@@ -4371,7 +4655,7 @@ def _setup_reviewer_locks() -> None:
 
 
 def on_state_shortcuts_will_change(state: str, shortcuts: list) -> None:
-    if state != "review":
+    if state not in ("review", "overview"):
         return
     for i, item in enumerate(shortcuts):
         if not isinstance(item, tuple) or len(item) < 2:

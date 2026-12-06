@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import time
+from datetime import datetime, timedelta
 
 # revlog.type: 0 learning, 1 review, 2 relearning, 3 filtered (early review).
 # 4 and 5 are manual reschedules, which aren't real answers.
@@ -160,8 +161,22 @@ class SessionStats:
         if rebuilt or all(len(h) >= 5 for h in self._history):
             self.note_ids = rebuilt
 
-    def payload(self, col, focus_seconds: float, card_mode: bool = False, card_target: int = 20) -> dict:
+    def payload(
+        self,
+        col,
+        focus_seconds: float,
+        card_mode: bool = False,
+        card_target: int = 20,
+        *,
+        completed: int = 0,
+        cycle: int = 4,
+        short_break_sec: float = 300.0,
+        long_break_sec: float = 900.0,
+        current_break_remaining: float = 0.0,
+        avg_quiz_sec_today: float = 0.0,
+    ) -> dict:
         cards = sum(self.buttons)
+        exact_per_card = (self.ms / 1000.0 / cards) if cards else None
         out = {
             "cards": cards,
             "again": self.buttons[0],
@@ -170,12 +185,28 @@ class SessionStats:
             "easy": self.buttons[3],
             "new": self.new,
             "retention": _pct(self.reviews_passed, self.reviews),
-            "per_card": round(self.ms / 1000 / cards) if cards else None,
+            "per_card": round(exact_per_card) if exact_per_card is not None else None,
+            "_exact_per_card": exact_per_card,
             "today_cards": None,
             "today_retention": None,
         }
         out.update(today(col))
-        out.update(finish_line(col, out, focus_seconds, card_mode=card_mode, card_target=card_target))
+        out.update(
+            finish_line(
+                col,
+                out,
+                focus_seconds,
+                card_mode=card_mode,
+                card_target=card_target,
+                completed=completed,
+                cycle=cycle,
+                short_break_sec=short_break_sec,
+                long_break_sec=long_break_sec,
+                current_break_remaining=current_break_remaining,
+                avg_quiz_sec_today=avg_quiz_sec_today,
+            )
+        )
+        out.pop("_exact_per_card", None)
         return out
 
 
@@ -200,19 +231,93 @@ def today(col) -> dict:
     }
 
 
-def finish_line(col, out: dict, focus_seconds: float, card_mode: bool = False, card_target: int = 20) -> dict:
-    """Cards still due in the deck you're studying, and roughly how many focus sessions that is."""
+def deck_avg_per_card(col) -> float | None:
+    """Average seconds per answer for the currently selected deck (and subdecks)."""
+    try:
+        decks = getattr(col, "decks", None)
+        sched = getattr(col, "sched", None)
+        db = getattr(col, "db", None)
+        if not (decks and sched and db and hasattr(decks, "current")):
+            return None
+        cur = decks.current()
+        if not isinstance(cur, dict) or "id" not in cur:
+            return None
+        did = int(cur["id"])
+        if hasattr(decks, "deck_and_child_ids"):
+            dids = [int(x) for x in decks.deck_and_child_ids(did)]
+        else:
+            dids = [did]
+        if not dids:
+            return None
+        placeholders = ",".join("?" for _ in dids)
+        since_today = (int(sched.day_cutoff) - 86400) * 1000
+        sql = (
+            "select count(), sum(min(r.time, 60000)) "
+            "from revlog r join cards c on r.cid = c.id "
+            f"where c.did in ({placeholders}) and r.id > ? and r.type in (0, 1, 2, 3)"
+        )
+        row = db.first(sql, *dids, since_today)
+        cnt = int((row[0] if row else 0) or 0)
+        ms = int((row[1] if row else 0) or 0)
+        if cnt >= 5 and ms > 0:
+            return (ms / 1000.0) / cnt
+        since_14d = since_today - 13 * 86400 * 1000
+        row14 = db.first(sql, *dids, since_14d)
+        cnt14 = int((row14[0] if row14 else 0) or 0)
+        ms14 = int((row14[1] if row14 else 0) or 0)
+        if cnt14 > 0 and ms14 > 0:
+            return (ms14 / 1000.0) / cnt14
+    except Exception:
+        return None
+    return None
+
+
+def finish_line(
+    col,
+    out: dict,
+    focus_seconds: float,
+    card_mode: bool = False,
+    card_target: int = 20,
+    *,
+    completed: int = 0,
+    cycle: int = 4,
+    short_break_sec: float = 300.0,
+    long_break_sec: float = 900.0,
+    current_break_remaining: float = 0.0,
+    avg_quiz_sec_today: float = 0.0,
+    now: datetime | None = None,
+) -> dict:
+    """Cards still due in the deck you're studying, sessions remaining, and estimated finish clock time."""
     try:
         left = sum(col.sched.counts())
     except Exception:
         return {}
     sessions = None
+    deck_pace = deck_avg_per_card(col)
+    fallback_pace = out.get("_exact_per_card") or out.get("per_card") or out.get("today_per_card")
+    pace = deck_pace if (deck_pace and deck_pace > 0) else fallback_pace
+
     if left:
         if card_mode and card_target > 0:
             sessions = max(1, math.ceil(left / card_target))
-        else:
-            # Your pace from the session you just did, or from today if that session was empty.
-            pace = out.get("per_card") or out.get("today_per_card")
-            if pace and focus_seconds > 0:
-                sessions = max(1, math.ceil(left * pace / focus_seconds))
-    return {"left": left, "sessions_left": sessions}
+        elif pace and focus_seconds > 0:
+            sessions = max(1, math.ceil(left * pace / focus_seconds))
+
+    res: dict = {"left": left, "sessions_left": sessions}
+    if left > 0 and pace and pace > 0:
+        n_sessions = max(1, int(sessions or 1))
+        cyc = max(1, int(cycle or 4))
+        comp = max(0, int(completed or 0))
+        focus_rem = float(left) * float(pace)
+        breaks_rem = max(0.0, float(current_break_remaining or 0.0))
+        avg_q = max(0.0, float(avg_quiz_sec_today or 0.0))
+        for k in range(1, n_sessions):
+            is_long = ((comp + k) % cyc) == 0
+            breaks_rem += (float(long_break_sec) if is_long else float(short_break_sec)) + avg_q
+        eta_sec = focus_rem + breaks_rem
+        ref_now = now or datetime.now()
+        eta_dt = ref_now + timedelta(seconds=eta_sec)
+        res["eta_time"] = eta_dt.strftime("%H:%M")
+        res["eta_minutes"] = max(1, int(round(eta_sec / 60.0)))
+        res["deck_per_card"] = round(float(pace), 1)
+    return res

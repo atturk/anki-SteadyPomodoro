@@ -112,12 +112,21 @@ def install_anki_mocks(cfg: dict) -> dict:
         def __getitem__(self, k):
             return self._d[k]
 
+    class DummyDecks:
+        def current(self):
+            return {"id": 1}
+
+        def deck_and_child_ids(self, did):
+            return [int(did)]
+
     class DummyDB:
         def __init__(self):
             self.last_ease = 3
             self.card_to_note: dict[int, int] = {}
 
-        def first(self, _sql, cid):
+        def first(self, sql, *args):
+            if "from revlog r join cards c" in sql:
+                return (10, 80000)
             return (self.last_ease, 1, 5000)
 
         def scalar(self, sql, cid):
@@ -134,6 +143,7 @@ def install_anki_mocks(cfg: dict) -> dict:
     class DummyCol:
         def __init__(self):
             self.db = DummyDB()
+            self.decks = DummyDecks()
             self.sched = DummySched()
             self.allowed_query_nids: set[int] | None = None
             self.notes: dict[int, DummyNote] = {}
@@ -163,6 +173,14 @@ def install_anki_mocks(cfg: dict) -> dict:
             self.calls += 1
             self._dispatch.emit(fn)
 
+    class DummyOverview:
+        def __init__(self):
+            self.web = types.SimpleNamespace(eval=lambda _js: None)
+
+    class DummyDeckBrowser:
+        def __init__(self):
+            self.web = types.SimpleNamespace(eval=lambda _js: None)
+
     class DummyMainWindow(QtWidgets.QWidget):
         def __init__(self):
             super().__init__()
@@ -171,6 +189,8 @@ def install_anki_mocks(cfg: dict) -> dict:
             self.col = DummyCol()
             self.reviewer = DummyReviewer()
             self.reviewer.web = types.SimpleNamespace(eval=lambda _js: None, setFocus=lambda: None)
+            self.overview = DummyOverview()
+            self.deckBrowser = DummyDeckBrowser()
             self.bottomWeb = types.SimpleNamespace(
                 setEnabled=lambda _b: None,
                 isEnabled=lambda: True,
@@ -201,6 +221,10 @@ def install_anki_mocks(cfg: dict) -> dict:
 
     aqt_rev = types.ModuleType("aqt.reviewer")
     aqt_rev.Reviewer = DummyReviewer
+    aqt_ov = types.ModuleType("aqt.overview")
+    aqt_ov.Overview = DummyOverview
+    aqt_db = types.ModuleType("aqt.deckbrowser")
+    aqt_db.DeckBrowser = DummyDeckBrowser
     aqt_utils = types.ModuleType("aqt.utils")
     aqt_utils.showInfo = lambda *a, **kw: None
     aqt_utils.tooltip = lambda *a, **kw: None
@@ -210,6 +234,8 @@ def install_anki_mocks(cfg: dict) -> dict:
     sys.modules["aqt"] = aqt_mod
     sys.modules["aqt.qt"] = aqt_qt
     sys.modules["aqt.reviewer"] = aqt_rev
+    sys.modules["aqt.overview"] = aqt_ov
+    sys.modules["aqt.deckbrowser"] = aqt_db
     sys.modules["aqt.utils"] = aqt_utils
     sys.modules["aqt.theme"] = aqt_theme
     return {"mw": mw, "hooks": hooks_obj}
@@ -462,6 +488,76 @@ def main() -> int:
             assert pomo.running is False
             pomo.close_quiz()
             assert pomo.running is True, "Closing quiz with X must resume break timer"
+
+            # Manual pause -> yellow blinking state; start quiz -> green timer; manual resume during quiz -> hides green timer; re-pause -> yellow blinking
+            pomo.pause(by_user=True)
+            pl_paused = pomo.payload()
+            assert pl_paused["break_paused_manual"] is True
+            assert pl_paused["quiz_timer_visible"] is False
+
+            pomo.start_quiz(session_nums=[4], force_new=False)
+            pl_quiz_on = pomo.payload()
+            assert pl_quiz_on["quiz_timer_visible"] is True
+            assert pl_quiz_on["break_paused_manual"] is False
+
+            # User manually restarts break timer while keeping quiz open
+            pomo.start(by_user=True)
+            pl_manual_resume = pomo.payload()
+            assert pl_manual_resume["quiz_timer_visible"] is False
+            assert pomo.running is True
+
+            # User manually pauses again while quiz stays open -> yellow blinking
+            pomo.pause(by_user=True)
+            pl_repause = pomo.payload()
+            assert pl_repause["break_paused_manual"] is True
+            assert pl_repause["quiz_timer_visible"] is False
+            pomo.close_quiz()
+
+            # Menu toggle break screen + DeckBrowser auto-hide on 'D' + Overview injection
+            mod._refresh_menu()
+            bs_act = mod._menu_actions["break_screen"]
+            assert bs_act.isEnabled() is True
+            assert bs_act.text() == "Hide break screen"
+            pomo.toggle_break_screen()
+            assert pomo.break_screen_hidden is True
+            assert bs_act.text() == "Show break screen"
+            pomo.toggle_break_screen()
+            assert pomo.break_screen_hidden is False
+
+            # Simulate user pressing D to enter deckBrowser -> auto-hides break screen
+            mw.state = "deckBrowser"
+            mod.on_state_change("deckBrowser", "review")
+            assert pomo.break_screen_hidden is True
+            # Verify Overview/DeckBrowser webviews receive overlay HTML via hook
+            wc_ov = types.SimpleNamespace(head="", body="")
+            mod.on_webview_will_set_content(wc_ov, mw.overview)
+            assert "sp-break" in wc_ov.body
+            wc_db = types.SimpleNamespace(head="", body="")
+            mod.on_webview_will_set_content(wc_db, mw.deckBrowser)
+            assert "sp-break" in wc_db.body
+
+            # Back to review, simulate background elapsed time & record break on skip
+            mw.state = "review"
+            pomo.toggle_break_screen()
+            pomo.break_started_wall -= 200
+            pomo.break_quiz_sec = 40.0
+            pomo.skip()
+            assert pomo.mode == mod.FOCUS
+            assert mod._menu_actions["break_screen"].isEnabled() is False
+            assert len(pomo.today_breaks) >= 1
+            last_brk = pomo.today_breaks[-1]
+            assert last_brk["quiz_sec"] == 40
+            assert last_brk["actual_sec"] >= 195
+            assert last_brk["delta_sec"] == last_brk["non_quiz_actual_sec"] - last_brk["target_sec"]
+
+            # Test completing deck simultaneously with focus block -> transitions into overview with break screen
+            pomo.completed = 4
+            pomo._pending_natural_break = True
+            mw.state = "overview"
+            mod.on_state_change("overview", "review")
+            assert pomo.mode != mod.FOCUS
+            assert pomo.break_screen_hidden is False
+            assert "eta_time" in pomo.payload()["stats"]
             print("QUIZ_FLOW_OK")
         finally:
             mod.quiz.generate_quizzes_for_notes = orig_gen
