@@ -36,6 +36,10 @@
 #sp-root.sp-rest { --sp-accent: var(--sp-rest); }
 #sp-root:not(.sp-in-review) #sp-pill,
 #sp-root:not(.sp-in-review) #sp-thread { display: none; }
+html.sp-lock-scroll, html.sp-lock-scroll body {
+  overflow: hidden !important;
+  height: 100% !important;
+}
 #sp-root, #sp-root * { box-sizing: border-box; }
 
 /* ---------- progress thread ---------- */

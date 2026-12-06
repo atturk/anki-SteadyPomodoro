@@ -126,6 +126,7 @@ DEFAULTS = {
     "show_time": True,
     "show_thread": True,
     "break_screen": True,
+    "break_screen_shortcut": "",
     "break_tolerance_seconds": 5,
     "auto_sync_on_break": False,
     "triple_space_skip": True,
@@ -518,6 +519,13 @@ def _sync_reviewer_lock(preview: dict | None = None) -> None:
                         ),
                     )
                 else:
+                    card = getattr(rev, "card", None)
+                    if card is not None and hasattr(card, "start_timer"):
+                        try:
+                            # Reset Anki's per-card answer timer so break duration doesn't inflate revlog.time.
+                            card.start_timer()
+                        except Exception:
+                            pass
                     try:
                         if getattr(rev, "state", "") == "answer" and hasattr(rev, "_showEaseButtons"):
                             rev._showEaseButtons()
@@ -1883,7 +1891,12 @@ class Pomodoro:
             if self.is_break_covered(preview)
             else ""
         )
-        self._eval(f"{fix_opacity}window.SteadyPomo && SteadyPomo.sync({data})")
+        need_bootstrap = bool(
+            self.is_break_covered(preview)
+            or (self.mode != FOCUS and getattr(mw, "state", None) != "review")
+        )
+        prefix = _bootstrap_ui_js() if need_bootstrap else ""
+        self._eval(f"{prefix}{fix_opacity}window.SteadyPomo && SteadyPomo.sync({data})")
         _sync_reviewer_lock(preview)
         _refresh_menu(preview)
 
@@ -2093,6 +2106,22 @@ guard = PrayerGuard()
 
 
 # --------------------------------------------------------------------------- hooks
+
+
+def _bootstrap_ui_js() -> str:
+    """Dynamically injects Steady Pomodoro assets on pages that bypass webview_will_set_content (e.g. SvelteKit congrats)."""
+    saved = json.dumps(game_save).replace("</", "<\\/")
+    return (
+        "if (!window.SteadyPomo && document.head && document.body) {\n"
+        f"  if (!document.getElementById('sp-injected-style')) {{ var _s = document.createElement('style'); _s.id = 'sp-injected-style'; _s.textContent = {json.dumps(CSS)}; document.head.appendChild(_s); }}\n"
+        f"  if (!document.getElementById('sp-root')) {{ var _w = document.createElement('div'); _w.innerHTML = {json.dumps(HTML)}; while (_w.firstChild) document.body.appendChild(_w.firstChild); }}\n"
+        f"  window.SteadyPomoGameSave = {saved};\n"
+        f"  window.SteadyPomoWords = {json.dumps(WORDS)};\n"
+        f"  {GAMES_JS}\n"
+        f"  {SOUNDS_JS}\n"
+        f"  {JS}\n"
+        "}\n"
+    )
 
 
 def on_webview_will_set_content(web_content, context) -> None:
@@ -2369,6 +2398,7 @@ def _refresh_menu(preview: dict | None = None) -> None:
         act.setText(f"{label}  ({PHASE_NAMES[pomo.mode]} {left // 60}:{left % 60:02d})")
     bs_act = _menu_actions.get("break_screen")
     if bs_act is not None:
+        bs_act.setShortcut(QKeySequence(c.get("break_screen_shortcut") or ""))
         if pomo.mode == FOCUS or not c.get("break_screen"):
             bs_act.setEnabled(False)
             bs_act.setText("Show break screen")
@@ -2392,6 +2422,8 @@ def setup_menu() -> None:
     menu.addAction(toggle)
 
     break_toggle = QAction("Show break screen", mw)
+    break_toggle.setShortcut(QKeySequence(conf().get("break_screen_shortcut") or ""))
+    break_toggle.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
     break_toggle.triggered.connect(pomo.toggle_break_screen)
     menu.addAction(break_toggle)
 
@@ -3397,6 +3429,19 @@ class SettingsDialog(QDialog):
         )
         self.break_tolerance.setSpecialValueText("Off")
         form.addRow("Undo tolerance window", self.break_tolerance)
+
+        self.break_screen_shortcut = QKeySequenceEdit(
+            QKeySequence(c.get("break_screen_shortcut") or "")
+        )
+        bs_clear = QPushButton("Clear")
+        bs_clear.setFixedWidth(56)
+        bs_clear.clicked.connect(self.break_screen_shortcut.clear)
+        bs_row = QHBoxLayout()
+        bs_row.setContentsMargins(0, 0, 0, 0)
+        bs_row.setSpacing(6)
+        bs_row.addWidget(self.break_screen_shortcut, 1)
+        bs_row.addWidget(bs_clear)
+        form.addRow("Show/hide break screen shortcut", bs_row)
 
         self.auto_sync_on_break = QCheckBox("Sync automatically when break starts")
         self.auto_sync_on_break.setChecked(bool(c.get("auto_sync_on_break")))
@@ -4408,6 +4453,7 @@ class SettingsDialog(QDialog):
             show_time=self.show_time.isChecked(),
             show_thread=self.show_thread.isChecked(),
             break_screen=self.break_screen.isChecked(),
+            break_screen_shortcut=self.break_screen_shortcut.keySequence().toString(),
             break_tolerance_seconds=self.break_tolerance.value(),
             auto_sync_on_break=self.auto_sync_on_break.isChecked(),
             triple_space_skip=self.triple_space_skip.isChecked(),
@@ -4504,6 +4550,9 @@ class SettingsDialog(QDialog):
         act = _menu_actions.get("toggle")
         if act is not None:
             act.setShortcut(QKeySequence(c["shortcut"]))
+        bs_act = _menu_actions.get("break_screen")
+        if bs_act is not None:
+            bs_act.setShortcut(QKeySequence(c.get("break_screen_shortcut") or ""))
 
         if c["prayer_breaks"] and PrayerGuard.location(c) is None:
             tooltip("Prayer pauses need a location. Choose one in Settings \u2192 Prayer times.", period=5000)
@@ -4690,6 +4739,17 @@ if hasattr(gui_hooks, "profile_did_open"):
     gui_hooks.profile_did_open.append(on_profile_open)
 if hasattr(gui_hooks, "theme_did_change"):
     gui_hooks.theme_did_change.append(on_theme_change)
+if hasattr(gui_hooks, "overview_did_refresh"):
+    gui_hooks.overview_did_refresh.append(
+        lambda _ov=None: QTimer.singleShot(30, pomo.push) if pomo.mode != FOCUS else None
+    )
+if getattr(getattr(mw, "web", None), "loadFinished", None) is not None:
+    try:
+        mw.web.loadFinished.connect(
+            lambda _ok=True: QTimer.singleShot(30, pomo.push) if pomo.mode != FOCUS else None
+        )
+    except Exception:
+        pass
 
 _setup_reviewer_locks()
 mw.addonManager.setConfigAction(ADDON, open_settings)

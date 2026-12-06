@@ -175,7 +175,11 @@ def install_anki_mocks(cfg: dict) -> dict:
 
     class DummyOverview:
         def __init__(self):
-            self.web = types.SimpleNamespace(eval=lambda _js: None)
+            self.last_eval = ""
+            self.web = types.SimpleNamespace(eval=self._eval)
+
+        def _eval(self, js):
+            self.last_eval = js
 
     class DummyDeckBrowser:
         def __init__(self):
@@ -565,6 +569,23 @@ def main() -> int:
             assert pomo.mode != mod.FOCUS
             assert pomo.break_screen_hidden is False
             assert "eta_time" in pomo.payload()["stats"]
+            # Verify _bootstrap_ui_js() injects on pages bypassing webview_will_set_content (SvelteKit congrats)
+            assert "if (!window.SteadyPomo" in mw.overview.last_eval
+            assert "SteadyPomo.sync(" in mw.overview.last_eval
+
+            # Verify card.start_timer() resets when break cover lifts (Hide break screen / Skip back to review)
+            timer_resets = [0]
+            mw.state = "review"
+            mw.reviewer.card = types.SimpleNamespace(
+                id=999, start_timer=lambda: timer_resets.__setitem__(0, timer_resets[0] + 1)
+            )
+            pomo.push()
+            assert pomo.is_break_covered() is True
+            before_resets = timer_resets[0]
+            pomo.toggle_break_screen()
+            assert pomo.is_break_covered() is False
+            assert timer_resets[0] == before_resets + 1, "card.start_timer() must reset when break cover lifts"
+            pomo.toggle_break_screen()
             print("QUIZ_FLOW_OK")
         finally:
             mod.quiz.generate_quizzes_for_notes = orig_gen
@@ -628,6 +649,16 @@ def main() -> int:
         finally:
             mod.quiz.fetch_models = orig_fetch
             mod.quiz.test_connection = orig_test_conn
+
+        # Verify break_screen_shortcut setting saves cleanly & updates menu shortcut
+        dlg.break_screen_shortcut.setKeySequence(mod.QKeySequence("Ctrl+Shift+B"))
+        vals = dlg.values()
+        assert vals["break_screen_shortcut"] in ("Ctrl+Shift+B", "Meta+Shift+B", "Shift+Ctrl+B") or bool(vals["break_screen_shortcut"])
+        dlg.save()
+        assert mod.conf()["break_screen_shortcut"] == vals["break_screen_shortcut"]
+        assert mod._menu_actions["break_screen"].shortcut().toString() == vals["break_screen_shortcut"]
+        # Clear shortcut back cleanly
+        cfg["break_screen_shortcut"] = ""
 
         dlg.close()
 

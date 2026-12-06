@@ -32,6 +32,7 @@
   "show_time": true,
   "show_thread": true,
   "break_screen": true,
+  "break_screen_shortcut": "",
   "break_tolerance_seconds": 5,
   "auto_sync_on_break": false,
   "triple_space_skip": true,

@@ -172,6 +172,10 @@
     if (s.quiz && s.quiz.open) cls.push("sp-quiz-open");
     var pr = s.prayer || {};
     var snd = s.sound || {};
+    var coveredNow = !!(pr.active || (s.break_screen && s.mode !== "focus"));
+    if (document.documentElement) {
+      document.documentElement.classList.toggle("sp-lock-scroll", coveredNow);
+    }
     var phase = s.mode + ":" + s.completed;
     if (phase !== mutedPhase) { muted = false; mutedPhase = phase; }
     // Plays while the timer runs (breaks only, unless chosen for focus too), never during prayer.
@@ -1065,6 +1069,9 @@
     stop: function () {
       clearInterval(ticker);
       if (pulseTimer) clearTimeout(pulseTimer);
+      if (document.documentElement) {
+        document.documentElement.classList.remove("sp-lock-scroll");
+      }
       window.removeEventListener("resize", place);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
