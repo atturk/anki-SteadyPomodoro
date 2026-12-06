@@ -1,6 +1,6 @@
 {
   "package": "steady_pomodoro",
   "name": "Steady Pomodoro",
-  "human_version": "0.2.0",
+  "human_version": "0.2.1",
   "min_point_version": 50
 }

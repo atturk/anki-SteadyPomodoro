@@ -151,10 +151,23 @@ def install_anki_mocks(cfg: dict) -> dict:
     class DummyMenuBar(QtWidgets.QMenuBar):
         pass
 
+    class DummyTaskman(QtCore.QObject):
+        _dispatch = QtCore.pyqtSignal(object)
+
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+            self._dispatch.connect(lambda fn: fn(), QtCore.Qt.ConnectionType.QueuedConnection)
+
+        def run_on_main(self, fn):
+            self.calls += 1
+            self._dispatch.emit(fn)
+
     class DummyMainWindow(QtWidgets.QWidget):
         def __init__(self):
             super().__init__()
             self.state = "review"
+            self.taskman = DummyTaskman()
             self.col = DummyCol()
             self.reviewer = DummyReviewer()
             self.reviewer.web = types.SimpleNamespace(eval=lambda _js: None, setFocus=lambda: None)
@@ -393,9 +406,12 @@ def main() -> int:
 
             # Simulate running break timer -> start_quiz(session_nums=[1, 4])
             # Session 1 has [101, 102], Session 4 has [201,202,203,300..304] -> filtered = [101, 300, 301] (N=3, need 2..3)
+            taskman_before_quiz = mw.taskman.calls
             pomo.running = True
             pomo.ends_at = 9999999999.0
             pomo.start_quiz(session_nums=[1, 4], force_new=False)
+            app.processEvents()
+            assert mw.taskman.calls > taskman_before_quiz, "start_quiz must marshal finish callback via taskman"
 
             assert pomo.running is False, "Break timer must auto-pause during quiz mode"
             assert pomo._quiz_paused_timer is True
@@ -473,6 +489,43 @@ def main() -> int:
             page = dlg.tabs.currentWidget()
             inner = page.widget() if isinstance(page, QtWidgets.QScrollArea) else page
             all_issues.extend(check_widget_layout(slug, inner))
+
+        # Verify _load_quiz_models and _test_quiz_llm dispatch back to main thread from a REAL worker thread
+        orig_fetch = mod.quiz.fetch_models
+        orig_test_conn = mod.quiz.test_connection
+        mod.quiz.fetch_models = lambda _b, _k, preset="": ["google/gemini-2.5-flash", "openrouter/free"]
+        mod.quiz.test_connection = lambda _b, _k, _m, preset="": "OK"
+        try:
+            dlg.tabs.setCurrentIndex(mod.QUIZ_TAB_INDEX)
+            app.processEvents()
+
+            calls_before = mw.taskman.calls
+            dlg._load_quiz_models()
+            for _ in range(80):
+                app.processEvents()
+                if dlg.quiz_load_models_btn.isEnabled():
+                    break
+                QtCore.QThread.msleep(10)
+            assert dlg.quiz_load_models_btn.isEnabled(), "Load models button stayed disabled!"
+            assert mw.taskman.calls > calls_before
+            assert dlg.quiz_llm_status.text() == "Loaded 2 models."
+            assert dlg.quiz_llm_model.count() >= 2
+
+            calls_before = mw.taskman.calls
+            dlg._test_quiz_llm()
+            for _ in range(80):
+                app.processEvents()
+                if dlg.quiz_test_llm_btn.isEnabled():
+                    break
+                QtCore.QThread.msleep(10)
+            assert dlg.quiz_test_llm_btn.isEnabled(), "Test button stayed disabled!"
+            assert mw.taskman.calls > calls_before
+            assert dlg.quiz_llm_status.text() == "Connection OK (OK)"
+            print("SETTINGS_ASYNC_DISPATCH_OK")
+        finally:
+            mod.quiz.fetch_models = orig_fetch
+            mod.quiz.test_connection = orig_test_conn
+
         dlg.close()
 
         # Check QuizBankDialog & QuizEditDialog layout

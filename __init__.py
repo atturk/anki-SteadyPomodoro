@@ -74,6 +74,15 @@ except ImportError:  # very old Anki
 ADDON = __name__
 HERE = os.path.dirname(__file__)
 
+
+def _run_on_main(fn) -> None:
+    """Schedules a callable onto Anki's Qt main thread from a background worker."""
+    taskman = getattr(mw, "taskman", None)
+    if taskman is not None and hasattr(taskman, "run_on_main"):
+        taskman.run_on_main(fn)
+    else:
+        QTimer.singleShot(0, fn)
+
 DEFAULTS = {
     "card_mode": False,
     "card_target": 20,
@@ -1017,7 +1026,7 @@ class Pomodoro:
             def finish() -> None:
                 self._on_quiz_generated(gen_id, generated, err_msg)
 
-            QTimer.singleShot(0, finish)
+            _run_on_main(finish)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3480,7 +3489,7 @@ class SettingsDialog(QDialog):
                     self.quiz_llm_model.setCurrentText(cur)
                 self.quiz_llm_status.setText(f"Loaded {len(models)} models.")
 
-            QTimer.singleShot(0, done)
+            _run_on_main(done)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3508,7 +3517,7 @@ class SettingsDialog(QDialog):
                     f"Error: {err}" if err else f"Connection OK ({reply})"
                 )
 
-            QTimer.singleShot(0, done)
+            _run_on_main(done)
 
         threading.Thread(target=worker, daemon=True).start()
 
