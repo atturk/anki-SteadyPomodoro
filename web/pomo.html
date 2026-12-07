@@ -61,6 +61,8 @@
           </span>
           <span class="sp-break-icon-btn sp-quiz-launch-btn" role="button" id="sp-break-quiz" data-local="quizstart" title="Practice Qbank quiz from reviewed cards">
             <svg viewBox="0 0 16 16"><path d="M3.2 3.2h9.6a1 1 0 0 1 1 1v7.6a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1V4.2a1 1 0 0 1 1-1z"/><path d="M5.2 6.3h5.6M5.2 8.7h3.6"/><circle cx="10.8" cy="9.2" r="1.1" class="sp-solid"/></svg>
+            <span id="sp-q-badge-ready" class="sp-q-badge sp-q-badge-tr"></span>
+            <span id="sp-q-badge-gen" class="sp-q-badge sp-q-badge-bl"></span>
           </span>
           <span class="sp-text-btn sp-quiet sp-sound-btn sp-icon-btn" role="button" data-local="mute" title="Mute the background sound for this break">
             <svg viewBox="0 0 16 16" class="sp-ico-sound"><path class="sp-solid" d="M3 6.2h2.2L8.4 3.6v8.8L5.2 9.8H3z"/><path d="M10.6 5.6a3.4 3.4 0 0 1 0 4.8M12.4 3.9a5.8 5.8 0 0 1 0 8.2"/></svg><svg viewBox="0 0 16 16" class="sp-ico-muted"><path class="sp-solid" d="M3 6.2h2.2L8.4 3.6v8.8L5.2 9.8H3z"/><path d="M10.8 6.2l3 3.6M13.8 6.2l-3 3.6"/></svg>
@@ -91,19 +93,21 @@
               </div>
               <div id="sp-prog-track"><div id="sp-prog-fill"></div></div>
             </div>
-            <div id="sp-st-chart-box">
+            <div id="sp-st-pager-box">
               <div class="sp-chart-head">
-                <span id="sp-chart-title">Today's sessions</span>
+                <div id="sp-chart-pager" class="sp-seg" data-page="0" role="tablist">
+                  <div class="sp-seg-thumb"></div>
+                  <span class="sp-seg-btn" role="tab" data-local="chartpage" data-page="0">Sessions</span>
+                  <span class="sp-seg-btn" role="tab" data-local="chartpage" data-page="1">Timing</span>
+                </div>
                 <span id="sp-chart-hover"></span>
               </div>
-              <div id="sp-st-chart"></div>
-            </div>
-            <div id="sp-st-breaks-box">
-              <div class="sp-chart-head">
-                <span id="sp-breaks-title">Today's breaks</span>
-                <span id="sp-breaks-hover"></span>
+              <div class="sp-carousel">
+                <div id="sp-chart-slides" class="sp-track-slides">
+                  <div class="sp-slide"><div id="sp-st-chart"></div></div>
+                  <div class="sp-slide"><div id="sp-st-timing-chart"></div></div>
+                </div>
               </div>
-              <div id="sp-st-breaks-chart"></div>
             </div>
           </div>
         </div>

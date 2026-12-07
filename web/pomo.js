@@ -20,6 +20,9 @@
   var swallowClick = false;
   var selectedSessions = {};
   var pendingDeleteQuizId = "";
+  var activeChartPage = 0;
+  var sessionsHoverText = "";
+  var timingHoverText = "";
   var EDGE = 4; // keep the pill at least this far inside the window
   var $ = function (id) { return document.getElementById(id); };
 
@@ -167,6 +170,7 @@
     if (s.mode === "focus") {
       selectedSessions = {};
       pendingDeleteQuizId = "";
+      activeChartPage = 0;
     }
     if (s.quiz_enabled) cls.push("sp-quiz-on");
     if (s.quiz && s.quiz.open) cls.push("sp-quiz-open");
@@ -244,6 +248,7 @@
       skipPillBtn.title = s.mode !== "focus" ? "Start next focus session" : "Skip to next phase";
     }
     renderQuiz(s.quiz);
+    updateQuizBadges();
     var done = s.completed % s.cycle;
     if (done === 0 && s.completed > 0) done = s.cycle;
     $("sp-break-meta").textContent = s.completed > 0 ? done + " of " + s.cycle + " sessions done" : "";
@@ -303,8 +308,7 @@
         leftEl.appendChild(etaSpan);
       }
     }
-    renderProgressChart(st, todayLog);
-    renderBreakPunctuality(todayBreaks);
+    renderProgressChart(st, todayLog, todayBreaks);
   }
 
   function svgEl(tag, attrs) {
@@ -315,7 +319,92 @@
     return el;
   }
 
-  function renderProgressChart(st, todayLog) {
+  function setChartPage(idx) {
+    activeChartPage = idx === 1 ? 1 : 0;
+    var pager = $("sp-chart-pager");
+    var slides = $("sp-chart-slides");
+    var hoverEl = $("sp-chart-hover");
+    if (pager) pager.setAttribute("data-page", String(activeChartPage));
+    if (slides) slides.style.transform = activeChartPage === 1 ? "translateX(-50%)" : "translateX(0%)";
+    if (hoverEl) hoverEl.textContent = activeChartPage === 1 ? timingHoverText : sessionsHoverText;
+  }
+
+  function updateQuizBadges() {
+    var readyEl = $("sp-q-badge-ready");
+    var genEl = $("sp-q-badge-gen");
+    var btn = $("sp-break-quiz");
+    if (!readyEl || !genEl || !btn || !state) return;
+    var quizOpen = !!(state.quiz && state.quiz.open);
+    var meta = state.quiz_badge_meta;
+    if (!meta || !state.quiz_enabled) {
+      readyEl.classList.add("sp-badge-hide");
+      genEl.classList.add("sp-badge-hide");
+      btn.title = quizOpen ? "Close quiz mode" : "Practice Qbank quiz from reviewed cards";
+      return;
+    }
+    var sessMap = meta.session_nids || {};
+    var selNums = getSelectedNums();
+    var pool = [];
+    var seen = {};
+    function pushNids(arr) {
+      if (!Array.isArray(arr)) return;
+      for (var i = 0; i < arr.length; i++) {
+        var v = Number(arr[i]);
+        if (!seen[v]) { seen[v] = true; pool.push(v); }
+      }
+    }
+    if (selNums.length) {
+      for (var s = 0; s < selNums.length; s++) pushNids(sessMap[String(selNums[s])]);
+    } else if (state.today_log && state.today_log.length) {
+      var latest = state.today_log[state.today_log.length - 1];
+      pushNids(sessMap[String(latest.num)]);
+    } else if (sessMap.current) {
+      pushNids(sessMap.current);
+    }
+
+    var nTotal = pool.length;
+    var readyCount = 0;
+    var genCount = 0;
+    if (nTotal > 0) {
+      var minTotal = Math.max(1, Math.ceil(nTotal / 2));
+      var bank = Array.isArray(meta.unanswered_bank) ? meta.unanswered_bank : [];
+      var covered = {};
+      for (var bi = 0; bi < bank.length && readyCount < nTotal; bi++) {
+        var nids = bank[bi];
+        var matches = false;
+        for (var ni = 0; ni < nids.length; ni++) {
+          if (seen[Number(nids[ni])]) { matches = true; break; }
+        }
+        if (matches) {
+          readyCount++;
+          for (var nj = 0; nj < nids.length; nj++) covered[Number(nids[nj])] = true;
+        }
+      }
+      var uncovered = 0;
+      for (var pi = 0; pi < pool.length; pi++) {
+        if (!covered[pool[pi]]) uncovered++;
+      }
+      if (readyCount < minTotal && uncovered > 0) genCount = uncovered;
+    }
+
+    readyEl.textContent = String(readyCount);
+    genEl.textContent = String(genCount);
+    readyEl.classList.toggle("sp-badge-hide", !(meta.show_ready && readyCount > 0));
+    genEl.classList.toggle("sp-badge-hide", !(meta.show_generate && genCount > 0));
+
+    if (quizOpen) {
+      btn.title = "Close quiz mode";
+    } else {
+      var tipParts = [];
+      if (readyCount > 0) tipParts.push(readyCount + " ready");
+      if (genCount > 0) tipParts.push(genCount + " cards \u2192 AI");
+      btn.title = tipParts.length
+        ? ("Practice Qbank quiz (" + tipParts.join(" \u00b7 ") + ")")
+        : "Practice Qbank quiz from reviewed cards";
+    }
+  }
+
+  function renderProgressChart(st, todayLog, todayBreaks) {
     var progBox = $("sp-st-progress");
     if (progBox) {
       var doneToday = st && st.today_cards != null ? Number(st.today_cards) : null;
@@ -331,20 +420,19 @@
       }
     }
 
-    var chartBox = $("sp-st-chart-box");
+    var pagerBox = $("sp-st-pager-box");
     var chartHost = $("sp-st-chart");
     var hoverEl = $("sp-chart-hover");
-    var titleEl = $("sp-chart-title");
-    if (!chartBox || !chartHost) return;
+    if (!pagerBox || !chartHost) return;
 
     chartHost.innerHTML = "";
     chartHost.classList.remove("sp-hovering", "sp-has-selection");
     var items = Array.isArray(todayLog) ? todayLog : [];
     if (!items.length) {
-      chartBox.style.display = "none";
+      pagerBox.style.display = "none";
       return;
     }
-    chartBox.style.display = "block";
+    pagerBox.style.display = "block";
 
     function fmtEntry(e) {
       var s = "#" + e.num + " \u00b7 " + (e.cards || 0) + "c";
@@ -353,6 +441,7 @@
       return s;
     }
     var colEls = [];
+    var defaultReadout = fmtEntry(items[items.length - 1]);
     function refreshChartSelectionUI() {
       var selNums = getSelectedNums(items);
       var hasSel = selNums.length > 0;
@@ -361,22 +450,14 @@
         var pair = colEls[cIdx];
         pair.el.classList.toggle("sp-col-selected", !!selectedSessions[pair.num]);
       }
-      if (titleEl) {
-        if (hasSel) {
-          titleEl.textContent = "Selected: " + selNums.length + (selNums.length === 1 ? " session" : " sessions");
-        } else {
-          titleEl.textContent = items.length >= 16 ? "Last 16 sessions" : "Today\u2019s sessions (" + items.length + ")";
-        }
+      sessionsHoverText = hasSel
+        ? ("Pool: " + selNums.map(function (num) { return "#" + num; }).join(", "))
+        : defaultReadout;
+      if (hoverEl && activeChartPage === 0) {
+        hoverEl.textContent = sessionsHoverText;
       }
-      if (hoverEl) {
-        if (hasSel) {
-          hoverEl.textContent = selNums.map(function (num) { return "#" + num; }).join(", ");
-        } else {
-          hoverEl.textContent = fmtEntry(items[items.length - 1]);
-        }
-      }
+      updateQuizBadges();
     }
-    var defaultReadout = fmtEntry(items[items.length - 1]);
 
     var W = 320;
     var H = 84;
@@ -589,106 +670,191 @@
 
     refreshChartSelectionUI();
     chartHost.appendChild(svg);
+    renderTimingChart(items, todayBreaks);
+    setChartPage(activeChartPage);
   }
 
-  function renderBreakPunctuality(todayBreaks) {
-    var box = $("sp-st-breaks-box");
-    var host = $("sp-st-breaks-chart");
-    var hoverEl = $("sp-breaks-hover");
-    var titleEl = $("sp-breaks-title");
-    if (!box || !host) return;
-
+  function renderTimingChart(items, todayBreaks) {
+    var host = $("sp-st-timing-chart");
+    var hoverEl = $("sp-chart-hover");
+    if (!host) return;
     host.innerHTML = "";
     host.classList.remove("sp-hovering");
-    var items = Array.isArray(todayBreaks) ? todayBreaks : [];
-    if (!items.length) {
-      box.style.display = "none";
-      return;
+    var brkList = Array.isArray(todayBreaks) ? todayBreaks : [];
+    var brkMap = {};
+    for (var bi = 0; bi < brkList.length; bi++) {
+      brkMap[String(brkList[bi].num)] = brkList[bi];
     }
-    box.style.display = "block";
-    var n = items.length;
-    if (titleEl) titleEl.textContent = "Today's breaks (" + n + ")";
+    var tol = state && state.break_on_time_tolerance != null ? Number(state.break_on_time_tolerance) : 10;
 
-    var onTime = 0;
-    var sumDelta = 0;
-    var maxAbs = 30;
-    for (var i = 0; i < n; i++) {
-      var d = Number(items[i].delta_sec || 0);
-      if (d <= 0) onTime++;
-      sumDelta += d;
-      if (Math.abs(d) > maxAbs) maxAbs = Math.abs(d);
+    // Pace (s/card) stats across sessions
+    var paces = [];
+    var paceSum = 0;
+    for (var i = 0; i < items.length; i++) {
+      var pc = items[i].per_card != null ? Number(items[i].per_card) : null;
+      if (pc != null) { paces.push(pc); paceSum += pc; }
     }
-    maxAbs = Math.min(300, Math.max(45, maxAbs));
-    var avgD = Math.round(sumDelta / n);
-    var avgFmt = avgD === 0 ? "0s" : ((avgD > 0 ? "+" : "-") + Math.abs(avgD) + "s");
-    var defaultReadout = "On time " + onTime + "/" + n + " \u00b7 avg " + avgFmt;
-    if (hoverEl) hoverEl.textContent = defaultReadout;
+    var avgPace = paces.length ? Math.round(paceSum / paces.length) : null;
+    var onTimeCount = 0;
+    for (var k = 0; k < brkList.length; k++) {
+      if (Number(brkList[k].delta_sec || 0) <= tol) onTimeCount++;
+    }
+    var summaryParts = [];
+    if (avgPace != null) summaryParts.push("Avg " + avgPace + "s/c");
+    if (brkList.length) summaryParts.push("On time " + onTimeCount + "/" + brkList.length);
+    timingHoverText = summaryParts.join(" \u00b7 ") || "No timing data yet";
+    if (hoverEl && activeChartPage === 1) hoverEl.textContent = timingHoverText;
 
     function fmtDelta(sec) {
       var s = Math.round(Number(sec || 0));
-      if (s === 0) return "0:00";
+      if (s === 0) return "0s";
       var sign = s > 0 ? "+" : "-";
       var a = Math.abs(s);
-      return sign + Math.floor(a / 60) + ":" + (a % 60 < 10 ? "0" : "") + (a % 60);
+      return a >= 60 ? (sign + Math.floor(a / 60) + "m" + (a % 60 ? (a % 60 < 10 ? "0" : "") + (a % 60) : "")) : (sign + a + "s");
     }
 
-    function fmtEntry(b) {
-      var line = "#" + b.num + " \u00b7 " + fmtFloor(b.target_sec || 0) + " \u2192 " +
-        fmtFloor(b.actual_sec || 0) + " (" + fmtDelta(b.delta_sec || 0) + ")";
-      if (b.quiz_sec > 0) line += " \u00b7 quiz " + fmtFloor(b.quiz_sec);
-      return line;
+    function fmtTimingEntry(e, b) {
+      var parts = ["#" + e.num];
+      var pc = e.per_card != null ? (e.per_card + "s/c") : null;
+      if (pc && e.duration_sec) parts.push(pc + " (" + fmtFloor(e.duration_sec) + ")");
+      else if (pc) parts.push(pc);
+      else if (e.duration_sec) parts.push(fmtFloor(e.duration_sec));
+      if (b) {
+        var bStr = "brk " + fmtDelta(b.delta_sec || 0);
+        if (b.quiz_sec > 0) bStr += " \u00b7 Q " + fmtFloor(b.quiz_sec);
+        parts.push(bStr);
+      }
+      return parts.join(" \u00b7 ");
     }
 
-    var W = 236, H = 46;
-    var zeroY = 20;
-    var upMax = 16, downMax = 14;
-    var padX = 4;
-    var usableW = W - padX * 2;
-    var gap = n > 10 ? 3 : 5;
-    var bw = Math.min(18, Math.max(7, (usableW - gap * Math.max(0, n - 1)) / n));
-    var groupW = n * bw + Math.max(0, n - 1) * gap;
-    var startX = Math.max(padX, (W - groupW) / 2);
+    var n = items.length;
+    var W = 320, H = 84;
+    var sparkTop = 6, sparkBot = 25;
+    var zeroY = 51, upMax = 18, downMax = 15, labelY = 81;
+    var longCount = 0;
+    for (var lc = 0; lc < n - 1; lc++) {
+      if (items[lc].break_kind === "long") longCount++;
+    }
+    var cycleGap = 8, gap = n > 10 ? 5 : 7;
+    var availW = W - 12 - longCount * cycleGap - Math.max(0, n - 1) * gap;
+    var bw = Math.min(18, Math.max(8, Math.floor(availW / Math.max(1, n))));
+    var totalW = n * bw + Math.max(0, n - 1) * gap + longCount * cycleGap;
+    var startX = Math.round((W - totalW) / 2);
 
-    var svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Break punctuality chart" });
+    var svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Timing and pace chart" });
+    var defs = svgEl("defs");
+    var tGrad = svgEl("linearGradient", { id: "sp-timing-grad", x1: "0", y1: "0", x2: "0", y2: "1" });
+    tGrad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#5b7fa6", "stop-opacity": "0.26" }));
+    tGrad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#5b7fa6", "stop-opacity": "0" }));
+    defs.appendChild(tGrad);
+    svg.appendChild(defs);
+
+    var xPos = [];
+    var curX = startX;
+    for (i = 0; i < n; i++) {
+      xPos.push(curX);
+      curX += bw + gap;
+      if (i < n - 1 && items[i].break_kind === "long") curX += cycleGap;
+    }
+
+    // Pace sparkline (s/card) + average dashed reference
+    if (paces.length) {
+      var minP = Math.max(0, Math.min.apply(null, paces) - 2);
+      var maxP = Math.max.apply(null, paces) + 2;
+      if (maxP - minP < 4) { minP = Math.max(0, avgPace - 2); maxP = avgPace + 2; }
+      var spanP = Math.max(1, maxP - minP);
+      var avgY = sparkTop + (1 - (avgPace - minP) / spanP) * (sparkBot - sparkTop);
+      svg.appendChild(svgEl("line", {
+        x1: Math.max(4, startX - 4), y1: avgY.toFixed(1),
+        x2: Math.min(W - 4, startX + totalW + 4), y2: avgY.toFixed(1),
+        stroke: "var(--sp-hover-edge)", "stroke-width": "1", "stroke-dasharray": "2 3"
+      }));
+      var tPts = [];
+      for (i = 0; i < n; i++) {
+        if (items[i].per_card != null) {
+          var v = Number(items[i].per_card);
+          var py = sparkTop + (1 - (v - minP) / spanP) * (sparkBot - sparkTop);
+          tPts.push({ x: xPos[i] + bw / 2, y: py });
+        }
+      }
+      if (tPts.length >= 2) {
+        var lineD = "M " + tPts[0].x.toFixed(1) + " " + tPts[0].y.toFixed(1);
+        for (i = 1; i < tPts.length; i++) lineD += " L " + tPts[i].x.toFixed(1) + " " + tPts[i].y.toFixed(1);
+        var areaD = lineD + " L " + tPts[tPts.length - 1].x.toFixed(1) + " " + sparkBot +
+          " L " + tPts[0].x.toFixed(1) + " " + sparkBot + " Z";
+        svg.appendChild(svgEl("path", { d: areaD, fill: "url(#sp-timing-grad)" }));
+        svg.appendChild(svgEl("path", {
+          d: lineD, fill: "none", stroke: "#5b7fa6",
+          "stroke-width": "1.6", "stroke-linecap": "round", "stroke-linejoin": "round"
+        }));
+      }
+      for (i = 0; i < tPts.length; i++) {
+        svg.appendChild(svgEl("circle", {
+          cx: tPts[i].x.toFixed(1), cy: tPts[i].y.toFixed(1), r: "2.3",
+          fill: "var(--sp-ink)", stroke: "var(--sp-veil)", "stroke-width": "1"
+        }));
+      }
+    }
+
+    // Break zero baseline
     svg.appendChild(svgEl("line", {
-      x1: padX, y1: zeroY, x2: W - padX, y2: zeroY,
+      x1: Math.max(4, startX - 4), y1: zeroY,
+      x2: Math.min(W - 4, startX + totalW + 4), y2: zeroY,
       stroke: "var(--sp-hover-edge)", "stroke-width": "1", "stroke-dasharray": "2 2"
     }));
 
-    for (var j = 0; j < n; j++) {
-      (function (b, idx) {
-        var bx = startX + idx * (bw + gap);
+    var maxAbs = 45;
+    for (i = 0; i < brkList.length; i++) {
+      var aAbs = Math.abs(Number(brkList[i].delta_sec || 0));
+      if (aAbs > maxAbs) maxAbs = aAbs;
+    }
+    maxAbs = Math.min(300, maxAbs);
+
+    for (i = 0; i < n; i++) {
+      (function (e, bx) {
         var cx = bx + bw / 2;
-        var dSec = Number(b.delta_sec || 0);
-        var colG = svgEl("g", { "class": "sp-brk-col" });
+        var b = brkMap[String(e.num)] || null;
+        var colG = svgEl("g", { "class": "sp-t-col" + (e.break_kind === "long" ? " sp-col-long" : "") });
 
-        var color = "#6f9a6f";
-        if (dSec > 60) color = "#c4705a";
-        else if (dSec > 0) color = "#c9a24d";
+        if (b) {
+          var dSec = Number(b.delta_sec || 0);
+          var barColor = "#6f9a6f";
+          if (dSec > Math.max(60, tol)) barColor = "#c4705a";
+          else if (dSec > tol) barColor = "#c9a24d";
 
-        if (dSec > 0) {
-          var bh = Math.max(3, Math.round(Math.min(1, dSec / maxAbs) * upMax));
-          colG.appendChild(svgEl("rect", {
-            x: bx.toFixed(1), y: (zeroY - bh).toFixed(1),
-            width: bw.toFixed(1), height: bh, rx: 2, fill: color
-          }));
+          if (dSec > tol) {
+            var bhUp = Math.max(3, Math.round(Math.min(1, dSec / maxAbs) * upMax));
+            colG.appendChild(svgEl("rect", {
+              x: bx.toFixed(1), y: (zeroY - bhUp).toFixed(1),
+              width: bw.toFixed(1), height: bhUp, rx: 2.5, fill: barColor
+            }));
+          } else if (dSec > 0) {
+            // Within tolerance (>0 but <= tol): crisp green pill along baseline
+            colG.appendChild(svgEl("rect", {
+              x: bx.toFixed(1), y: (zeroY - 3).toFixed(1),
+              width: bw.toFixed(1), height: 4, rx: 2, fill: barColor
+            }));
+          } else {
+            var bhDn = Math.max(4, Math.round(Math.min(1, Math.abs(dSec) / maxAbs) * downMax));
+            colG.appendChild(svgEl("rect", {
+              x: bx.toFixed(1), y: zeroY,
+              width: bw.toFixed(1), height: bhDn, rx: 2.5, fill: barColor
+            }));
+          }
+          if (b.quiz_sec > 0) {
+            colG.appendChild(svgEl("circle", {
+              cx: cx.toFixed(1), cy: zeroY, r: "2.1", fill: "var(--sp-quiz-green)"
+            }));
+          }
         } else {
-          var bhDown = Math.max(4, Math.round(Math.min(1, Math.abs(dSec) / maxAbs) * downMax));
           colG.appendChild(svgEl("rect", {
-            x: bx.toFixed(1), y: zeroY,
-            width: bw.toFixed(1), height: bhDown, rx: 2, fill: color
+            x: bx.toFixed(1), y: zeroY - 1, width: bw.toFixed(1), height: 2, rx: 1,
+            fill: "var(--sp-track)"
           }));
         }
 
-        if (b.quiz_sec > 0) {
-          colG.appendChild(svgEl("circle", {
-            cx: cx.toFixed(1), cy: zeroY, r: "2",
-            fill: "var(--sp-quiz-green)"
-          }));
-        }
-
-        var numTxt = svgEl("text", { x: cx.toFixed(1), y: H - 2, "class": "sp-brk-num" });
-        numTxt.textContent = String(b.num);
+        var numTxt = svgEl("text", { x: cx.toFixed(1), y: labelY, "class": "sp-t-num" });
+        numTxt.textContent = String(e.num);
         colG.appendChild(numTxt);
 
         colG.appendChild(svgEl("rect", {
@@ -698,16 +864,24 @@
         colG.addEventListener("mouseenter", function () {
           host.classList.add("sp-hovering");
           colG.classList.add("sp-col-active");
-          if (hoverEl) hoverEl.textContent = fmtEntry(b);
+          if (hoverEl) hoverEl.textContent = fmtTimingEntry(e, b);
         });
         colG.addEventListener("mouseleave", function () {
           host.classList.remove("sp-hovering");
           colG.classList.remove("sp-col-active");
-          if (hoverEl) hoverEl.textContent = defaultReadout;
+          if (hoverEl) hoverEl.textContent = timingHoverText;
         });
 
         svg.appendChild(colG);
-      })(items[j], j);
+
+        if (i < n - 1 && e.break_kind === "long") {
+          var divX = bx + bw + (gap + cycleGap) / 2;
+          svg.appendChild(svgEl("line", {
+            x1: divX.toFixed(1), y1: zeroY - upMax, x2: divX.toFixed(1), y2: zeroY + downMax,
+            stroke: "var(--sp-hover-edge)", "stroke-width": "1", "stroke-dasharray": "2 2"
+          }));
+        }
+      })(items[i], xPos[i]);
     }
 
     host.appendChild(svg);
@@ -950,6 +1124,16 @@
         return;
       }
     }
+    if (state.quiz && state.quiz.open && (e.key === " " || e.code === "Space") &&
+        !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat && !state.quiz.loading && !state.quiz.completed &&
+          state.quiz.current && state.quiz.current.chosen != null) {
+        send("quiznext");
+      }
+      return;
+    }
     if (e.target && e.target.id === "sp-g-keys" && !state.expired && !e.metaKey && !e.ctrlKey) {
       return;
     }
@@ -980,8 +1164,14 @@
           muted = !muted;
           applyLook();
         } else if (act === "quizstart") {
-          var selNums = getSelectedNums();
-          send(selNums.length ? ("quizstart:" + selNums.join(",")) : "quizstart");
+          if (state && state.quiz && state.quiz.open) {
+            send("quizclose");
+          } else {
+            var selNums = getSelectedNums();
+            send(selNums.length ? ("quizstart:" + selNums.join(",")) : "quizstart");
+          }
+        } else if (act === "chartpage") {
+          setChartPage(Number(localEl.dataset.page || 0));
         } else if (act === "quizopt") {
           if (localEl.classList.contains("sp-q-locked")) return;
           send("quizanswer:" + localEl.dataset.quizId + ":" + localEl.dataset.optIdx);
@@ -1006,8 +1196,8 @@
       }
       if (state && state.expired && state.mode !== "focus" && e.target.closest("#sp-break")) {
         var quizOpen = !!(state.quiz && state.quiz.open);
-        if (quizOpen || e.target.closest("#sp-quiz-panel") || e.target.closest("#sp-st-chart-box") ||
-            e.target.closest("#sp-st-breaks-box") || e.target.closest("#sp-msg-nav") || e.target.closest("#sp-break-quiz")) {
+        if (quizOpen || e.target.closest("#sp-quiz-panel") || e.target.closest("#sp-st-pager-box") ||
+            e.target.closest("#sp-msg-nav") || e.target.closest("#sp-break-quiz")) {
           // Do not dismiss expired break when interacting with Quiz or chart selection.
           var cmdInExpired = e.target.closest("[data-cmd]");
           if (cmdInExpired && cmdInExpired.dataset.cmd !== "toggle" && cmdInExpired.dataset.cmd !== "skip") {

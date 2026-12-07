@@ -128,6 +128,7 @@ DEFAULTS = {
     "break_screen": True,
     "break_screen_shortcut": "",
     "break_tolerance_seconds": 5,
+    "break_on_time_tolerance_seconds": 10,
     "auto_sync_on_break": False,
     "triple_space_skip": True,
     "break_end_action": "return",
@@ -171,6 +172,8 @@ DEFAULTS = {
     "telegram_nag_message": "Still away? Your break ended {nag_minutes} min ago — come back to Anki!",
     # Qbank-style break Quiz mode (opt-in, off by default).
     "quiz_enabled": False,
+    "quiz_badge_ready": True,
+    "quiz_badge_generate": True,
     "quiz_language": "it",
     "quiz_prompt": "",
     "quiz_filter_scope": "all",
@@ -1280,6 +1283,67 @@ class Pomodoro:
         except Exception:
             tooltip(f"Could not open note {nid}", period=2000)
 
+    def advance_quiz_on_space(self) -> bool:
+        """Advances to the next quiz question (or completion) via Spacebar only after answering."""
+        if not self.quiz_open or self.quiz_loading or self.quiz_completed or not self.quiz_items:
+            return False
+        idx = max(0, min(self.quiz_index, len(self.quiz_items) - 1))
+        cur = self.quiz_items[idx]
+        if cur["id"] not in self.quiz_answers:
+            return False
+        self.next_quiz()
+        return True
+
+    def _quiz_badge_meta(self, c: dict) -> dict | None:
+        if not (self.mode != FOCUS and c.get("quiz_enabled") and c.get("break_screen") and not self.break_screen_hidden):
+            return None
+        show_ready = bool(c.get("quiz_badge_ready", True))
+        show_gen = bool(c.get("quiz_badge_generate", True))
+        if not show_ready and not show_gen:
+            return {"show_ready": False, "show_generate": False, "session_nids": {}, "unanswered_bank": []}
+
+        allowed: set[int] | None = None
+        scope = c.get("quiz_filter_scope") or "all"
+        query = (c.get("quiz_filter_query") or "").strip()
+        if scope == "query" and query and getattr(mw, "col", None) is not None:
+            try:
+                allowed = {int(nid) for nid in mw.col.find_notes(query)}
+            except Exception:
+                allowed = set()
+
+        session_nids: dict[str, list[int]] = {}
+        for entry in self.today_log[-16:]:
+            num_key = str(int(entry.get("num") or 0))
+            nids: list[int] = []
+            seen: set[int] = set()
+            for raw_id in entry.get("note_ids") or []:
+                v = int(raw_id)
+                if v not in seen and (allowed is None or v in allowed):
+                    seen.add(v)
+                    nids.append(v)
+            session_nids[num_key] = nids
+        if not self.today_log and self.session.note_ids:
+            nids_cur: list[int] = []
+            seen_cur: set[int] = set()
+            for raw_id in self.session.note_ids:
+                v = int(raw_id)
+                if v not in seen_cur and (allowed is None or v in allowed):
+                    seen_cur.add(v)
+                    nids_cur.append(v)
+            session_nids["current"] = nids_cur
+
+        unanswered_bank = [
+            list(q.get("note_ids") or [])
+            for q in self.quiz_bank.all_items()
+            if q.get("status") == "unanswered" and (q.get("note_ids") or [])
+        ]
+        return {
+            "show_ready": show_ready,
+            "show_generate": show_gen,
+            "session_nids": session_nids,
+            "unanswered_bank": unanswered_bank,
+        }
+
     def _quiz_payload(self) -> dict | None:
         if not self.quiz_open:
             return None
@@ -1873,7 +1937,9 @@ class Pomodoro:
             else None,
             "today_log": self.today_log[-16:] if self.mode != FOCUS else [],
             "today_breaks": self.today_breaks[-16:] if self.mode != FOCUS else [],
+            "break_on_time_tolerance": max(0, int(c.get("break_on_time_tolerance_seconds", 10))),
             "quiz_enabled": bool(c.get("quiz_enabled")) and bool(c.get("break_screen")) and not self.break_screen_hidden,
+            "quiz_badge_meta": self._quiz_badge_meta(c),
             "quiz": self._quiz_payload() if self.mode != FOCUS else None,
             "game_on": bool(c["break_games"]) and bool(c["break_screen"]) and not self.break_screen_hidden,
             "night": night_mode(),
@@ -3441,6 +3507,12 @@ class SettingsDialog(QDialog):
         self.break_tolerance.setSpecialValueText("Off")
         form.addRow("Undo tolerance window", self.break_tolerance)
 
+        self.break_on_time_tolerance = _spin(
+            0, 120, int(c.get("break_on_time_tolerance_seconds", 10)), " sec"
+        )
+        self.break_on_time_tolerance.setSpecialValueText("0 sec")
+        form.addRow("On-time break tolerance", self.break_on_time_tolerance)
+
         self.break_screen_shortcut = QKeySequenceEdit(
             QKeySequence(c.get("break_screen_shortcut") or "")
         )
@@ -3559,6 +3631,14 @@ class SettingsDialog(QDialog):
 
         self.quiz_body = QWidget()
         form = _setup_form(self.quiz_body, margins=(0, 6, 0, 0))
+
+        self.quiz_badge_ready = QCheckBox("Show top-right badge with ready unanswered quizzes")
+        self.quiz_badge_ready.setChecked(bool(c.get("quiz_badge_ready", True)))
+        form.addRow(self.quiz_badge_ready)
+
+        self.quiz_badge_generate = QCheckBox("Show bottom-left badge with flashcards sent to AI")
+        self.quiz_badge_generate.setChecked(bool(c.get("quiz_badge_generate", True)))
+        form.addRow(self.quiz_badge_generate)
 
         form.addRow(_section_heading("Prompt & language", top_margin=4))
 
@@ -4346,13 +4426,14 @@ class SettingsDialog(QDialog):
                 "No completed breaks logged yet today. Real break duration, pauses, and quiz time appear here."
             )
         else:
-            on_time = sum(1 for b in breaks if int(b.get("delta_sec") or 0) <= 0)
+            tol = max(0, int(self.break_on_time_tolerance.value())) if hasattr(self, "break_on_time_tolerance") else max(0, int(conf().get("break_on_time_tolerance_seconds", 10)))
+            on_time = sum(1 for b in breaks if int(b.get("delta_sec") or 0) <= tol)
             avg_delta = round(sum(int(b.get("delta_sec") or 0) for b in breaks) / len(breaks))
             avg_quiz = round(sum(int(b.get("quiz_sec") or 0) for b in breaks) / len(breaks))
             d_sign = "+" if avg_delta > 0 else ""
             quiz_part = f" · avg quiz {avg_quiz // 60}:{avg_quiz % 60:02d}" if avg_quiz > 0 else ""
             self.breaks_summary_label.setText(
-                f"On time {on_time}/{len(breaks)} · avg delta {d_sign}{avg_delta}s{quiz_part}"
+                f"On time {on_time}/{len(breaks)} (\u2264{tol}s) · avg delta {d_sign}{avg_delta}s{quiz_part}"
             )
             for row, b in enumerate(breaks):
                 num_txt = f"#{int(b.get('num') or row + 1)}"
@@ -4380,9 +4461,9 @@ class SettingsDialog(QDialog):
                     item = QTableWidgetItem(text)
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     if col == 5:
-                        if d_sec <= 0:
+                        if d_sec <= tol:
                             item.setForeground(QColor("#4d8257"))
-                        elif d_sec <= 60:
+                        elif d_sec <= max(60, tol):
                             item.setForeground(QColor("#b88418"))
                         else:
                             item.setForeground(QColor("#c4705a"))
@@ -4466,6 +4547,7 @@ class SettingsDialog(QDialog):
             break_screen=self.break_screen.isChecked(),
             break_screen_shortcut=self.break_screen_shortcut.keySequence().toString(),
             break_tolerance_seconds=self.break_tolerance.value(),
+            break_on_time_tolerance_seconds=self.break_on_time_tolerance.value(),
             auto_sync_on_break=self.auto_sync_on_break.isChecked(),
             triple_space_skip=self.triple_space_skip.isChecked(),
             break_end_action=self.break_end_action.currentData(),
@@ -4517,6 +4599,8 @@ class SettingsDialog(QDialog):
                 first_bot.get("nag_message") or DEFAULTS["telegram_nag_message"]
             ),
             quiz_enabled=self.quiz_enabled.isChecked(),
+            quiz_badge_ready=self.quiz_badge_ready.isChecked(),
+            quiz_badge_generate=self.quiz_badge_generate.isChecked(),
             quiz_language=self.quiz_language.currentData() or "it",
             quiz_prompt=self.quiz_prompt.toPlainText().strip(),
             quiz_filter_scope=self.quiz_filter_scope.currentData() or "all",
@@ -4724,7 +4808,10 @@ def on_state_shortcuts_will_change(state: str, shortcuts: list) -> None:
         if key == " " and callable(fn):
             def _wrap_space(_fn=fn):
                 if pomo.is_break_covered() and not _praying():
-                    pomo.register_break_space_press()
+                    if pomo.quiz_open:
+                        pomo.advance_quiz_on_space()
+                    else:
+                        pomo.register_break_space_press()
                     return None
                 return _fn()
 

@@ -449,10 +449,16 @@ def main() -> int:
             assert len(generated_batches) == 1
             assert generated_batches[0] == ([101, 300, 301], 2, 3)
 
-            # Before answering: payload MUST hide explanation & note_ids
-            pl_unanswered = pomo.payload()["quiz"]
+            # Before answering: payload MUST hide explanation & note_ids, and Space must NOT advance yet
+            pl_full = pomo.payload()
+            assert pl_full["break_on_time_tolerance"] == 10
+            assert isinstance(pl_full["quiz_badge_meta"], dict)
+            assert pl_full["quiz_badge_meta"]["show_ready"] is True
+            assert pl_full["quiz_badge_meta"]["show_generate"] is True
+            pl_unanswered = pl_full["quiz"]
             assert pl_unanswered["current"]["chosen"] is None
             assert pl_unanswered["current"]["note_ids"] == []
+            assert pomo.advance_quiz_on_space() is False
 
             qid = pl_unanswered["current"]["id"]
             # Answer correctly -> bank records 'correct', payload exposes note_ids
@@ -462,8 +468,10 @@ def main() -> int:
             assert pl_answered["current"]["note_ids"] == [101]
             assert pomo.quiz_bank.get(qid)["status"] == "correct"
 
-            # Next on last question -> completes quiz AND auto-resumes timer
-            pomo.next_quiz()
+            # Space after answering on last question -> advances to Congratulations & resumes break timer
+            taps_before = len(pomo._break_space_taps)
+            assert pomo.advance_quiz_on_space() is True
+            assert len(pomo._break_space_taps) == taps_before
             assert pomo.quiz_completed is True
             assert pomo.running is True, "Break timer must resume when quiz completes"
 
@@ -696,15 +704,26 @@ def main() -> int:
             mod.quiz.fetch_models = orig_fetch
             mod.quiz.test_connection = orig_test_conn
 
-        # Verify break_screen_shortcut setting saves cleanly & updates menu shortcut
+        # Verify break_screen_shortcut, break_on_time_tolerance, and quiz badge checkboxes save cleanly
         dlg.break_screen_shortcut.setKeySequence(mod.QKeySequence("Ctrl+Shift+B"))
+        dlg.break_on_time_tolerance.setValue(15)
+        dlg.quiz_badge_ready.setChecked(False)
+        dlg.quiz_badge_generate.setChecked(True)
         vals = dlg.values()
         assert vals["break_screen_shortcut"] in ("Ctrl+Shift+B", "Meta+Shift+B", "Shift+Ctrl+B") or bool(vals["break_screen_shortcut"])
+        assert vals["break_on_time_tolerance_seconds"] == 15
+        assert vals["quiz_badge_ready"] is False
+        assert vals["quiz_badge_generate"] is True
         dlg.save()
         assert mod.conf()["break_screen_shortcut"] == vals["break_screen_shortcut"]
+        assert mod.conf()["break_on_time_tolerance_seconds"] == 15
+        assert mod.conf()["quiz_badge_ready"] is False
+        assert mod.conf()["quiz_badge_generate"] is True
         assert mod._menu_actions["break_screen"].shortcut().toString() == vals["break_screen_shortcut"]
-        # Clear shortcut back cleanly
+        # Clear shortcut & tolerance back cleanly
         cfg["break_screen_shortcut"] = ""
+        cfg["break_on_time_tolerance_seconds"] = 10
+        cfg["quiz_badge_ready"] = True
 
         dlg.close()
 
