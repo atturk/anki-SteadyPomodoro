@@ -332,6 +332,14 @@ def shuffle_quiz_options(item: dict, rng: random.Random | None = None) -> dict:
     return out
 
 
+def shuffle_quizzes(items: list[dict], rng: random.Random | None = None) -> list[dict]:
+    """Returns a new list of copied quiz dicts in randomized presentation order."""
+    out = [dict(x) for x in items]
+    if len(out) > 1:
+        (rng or random).shuffle(out)
+    return out
+
+
 def parse_quizzes_response(raw_text: str, *, shuffle: bool = True) -> list[dict]:
     """Parses LLM JSON output into normalized quiz dicts (up to 5 options each)."""
     data = _extract_json_object(raw_text)
@@ -366,6 +374,8 @@ def parse_quizzes_response(raw_text: str, *, shuffle: bool = True) -> list[dict]
         out.append(normalized)
     if not out:
         raise ValueError("No valid quiz questions found in model response.")
+    if shuffle and len(out) > 1:
+        out = shuffle_quizzes(out)
     return out
 
 

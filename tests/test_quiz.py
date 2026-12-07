@@ -151,6 +151,45 @@ class TestQuizModule(unittest.TestCase):
         self.assertEqual(orig["options"][0], "Furosemide")
         self.assertGreater(len(seen_indices), 1)
 
+    def test_shuffle_quizzes_preserves_items_and_varies_order(self):
+        import json
+        import random
+
+        items = [
+            {"id": f"q{i}", "question": f"Q{i}", "options": ["A", "B", "C", "D", "E"], "correct_index": 0, "note_ids": [i]}
+            for i in range(5)
+        ]
+        rng = random.Random(123)
+        orders = set()
+        for _ in range(25):
+            sh = quiz.shuffle_quizzes(items, rng=rng)
+            self.assertEqual(sorted(x["id"] for x in sh), ["q0", "q1", "q2", "q3", "q4"])
+            orders.add(tuple(x["id"] for x in sh))
+        self.assertGreater(len(orders), 1)
+        # Input list order unchanged
+        self.assertEqual([x["id"] for x in items], ["q0", "q1", "q2", "q3", "q4"])
+
+        raw_multi = json.dumps({
+            "quizzes": [
+                {
+                    "question": f"Stem {i}",
+                    "options": ["A", "B", "C", "D", "E"],
+                    "correct_index": 0,
+                    "explanation": "Exp",
+                    "note_ids": [100 + i],
+                }
+                for i in range(6)
+            ]
+        })
+        unshuffled = quiz.parse_quizzes_response(raw_multi, shuffle=False)
+        self.assertEqual([q["question"] for q in unshuffled], [f"Stem {i}" for i in range(6)])
+        parsed_orders = set()
+        for _ in range(15):
+            parsed = quiz.parse_quizzes_response(raw_multi, shuffle=True)
+            self.assertEqual(sorted(q["question"] for q in parsed), [f"Stem {i}" for i in range(6)])
+            parsed_orders.add(tuple(q["question"] for q in parsed))
+        self.assertGreater(len(parsed_orders), 1)
+
     def test_verify_and_repair_note_ids(self):
         notes = [
             {"nid": 11, "text": "Asthma is treated with SABA acutely."},

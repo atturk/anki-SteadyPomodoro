@@ -1127,7 +1127,8 @@ class Pomodoro:
         gen_id = self.quiz_gen_id
         self.quiz_open = True
         self.quiz_error = ""
-        self.quiz_items = [quiz.shuffle_quiz_options(q) for q in recycled]
+        presented = [quiz.shuffle_quiz_options(q) for q in recycled]
+        self.quiz_items = quiz.shuffle_quizzes(presented)
         self.quiz_index = 0
         self.quiz_answers = {}
         self.quiz_completed = False
@@ -1192,7 +1193,13 @@ class Pomodoro:
             else:
                 tooltip(f"Could not generate additional quizzes: {err_msg}", period=2800)
         elif saved:
-            self.quiz_items.extend(saved)
+            new_items = quiz.shuffle_quizzes(saved)
+            if self.quiz_items:
+                keep = max(0, min(len(self.quiz_items), self.quiz_index + 1))
+                tail = self.quiz_items[keep:] + new_items
+                self.quiz_items = self.quiz_items[:keep] + quiz.shuffle_quizzes(tail)
+            else:
+                self.quiz_items = new_items
         elif not self.quiz_items:
             self.quiz_error = "No quizzes were returned by the model."
         self.push()

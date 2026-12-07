@@ -586,6 +586,34 @@ def main() -> int:
             assert pomo.is_break_covered() is False
             assert timer_resets[0] == before_resets + 1, "card.start_timer() must reset when break cover lifts"
             pomo.toggle_break_screen()
+            # Mixed-session quiz arrival: current question at quiz_index==0 stays stable while new items merge into tail
+            first_q = {
+                "id": "q_cur_0",
+                "question": "Recycled current Q",
+                "options": ["A", "B", "C", "D", "E"],
+                "correct_index": 0,
+                "explanation": "Exp",
+                "note_ids": [300],
+                "status": "unanswered",
+            }
+            pomo.quiz_open = True
+            pomo.quiz_gen_id += 1
+            cur_gen_id = pomo.quiz_gen_id
+            pomo.quiz_items = [first_q]
+            pomo.quiz_index = 0
+            pomo._on_quiz_generated(
+                cur_gen_id,
+                [
+                    {"question": "Incoming 1", "options": ["A", "B", "C", "D", "E"], "correct_index": 1, "explanation": "E1", "note_ids": [301]},
+                    {"question": "Incoming 2", "options": ["A", "B", "C", "D", "E"], "correct_index": 2, "explanation": "E2", "note_ids": [302]},
+                ],
+                "",
+            )
+            assert pomo.quiz_items[0]["id"] == "q_cur_0", "Current question must stay pinned on screen"
+            assert sorted(q["question"] for q in pomo.quiz_items[1:]) == ["Incoming 1", "Incoming 2"]
+            pomo.quiz_open = False
+            pomo.quiz_items = []
+
             # Test steadypomo:togglebreakscreen JS message and skip() during overtime
             mod.on_js_message(None, "steadypomo:togglebreakscreen", None)
             assert pomo.break_screen_hidden is True
