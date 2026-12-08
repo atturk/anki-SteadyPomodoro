@@ -7,11 +7,13 @@ the reviewer page only draws it.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import math
 import os
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timedelta
 
 from anki.hooks import wrap
@@ -178,6 +180,8 @@ DEFAULTS = {
     "quiz_prompt": "",
     "quiz_filter_scope": "all",
     "quiz_filter_query": "",
+    "quiz_profiles": None,
+    "quiz_critique_enabled": False,
     "quiz_llm_preset": "openrouter",
     "quiz_llm_base_url": "https://openrouter.ai/api/v1",
     "quiz_llm_api_key": "",
@@ -485,10 +489,12 @@ def _sync_reviewer_lock(preview: dict | None = None) -> None:
         except Exception:
             pass
 
+    modal_typing = bool(covered and p is not None and getattr(p, "quiz_regen_modal_open", False))
     for scut in getattr(mw, "stateShortcuts", None) or []:
         try:
-            if not scut.isEnabled():
-                scut.setEnabled(True)
+            want_enabled = not modal_typing
+            if scut.isEnabled() != want_enabled:
+                scut.setEnabled(want_enabled)
         except Exception:
             pass
 
@@ -610,6 +616,8 @@ class Pomodoro:
         self.quiz_answers: dict[str, int] = {}
         self.quiz_completed = False
         self.quiz_gen_id = 0
+        self.quiz_regenerating_id = ""
+        self.quiz_regen_modal_open = False
         self._quiz_paused_timer = False
         self._quiz_last_session_nums: list[int] | None = None
 
@@ -1008,6 +1016,10 @@ class Pomodoro:
         self.quiz_index = 0
         self.quiz_answers = {}
         self.quiz_completed = False
+        self.quiz_regenerating_id = ""
+        if self.quiz_regen_modal_open:
+            self.quiz_regen_modal_open = False
+            _sync_reviewer_lock()
         self._quiz_paused_timer = False
         self._quiz_last_session_nums = None
 
@@ -1084,23 +1096,9 @@ class Pomodoro:
         self._pause_for_quiz()
         pool_nids = self._collect_quiz_note_ids(session_nums)
 
-        scope = c.get("quiz_filter_scope") or "all"
-        query = (c.get("quiz_filter_query") or "").strip()
-        if scope == "query" and query and getattr(mw, "col", None) is not None:
-            try:
-                allowed = {int(nid) for nid in mw.col.find_notes(query)}
-                pool_nids = [nid for nid in pool_nids if nid in allowed]
-            except Exception as err:
-                self.quiz_open = True
-                self.quiz_loading = False
-                self.quiz_loading_more = False
-                self.quiz_items = []
-                self.quiz_completed = False
-                self.quiz_error = f"Invalid filter query: {err}"
-                self.push()
-                return
-
-        if not pool_nids:
+        profiles = quiz.get_quiz_profiles(c)
+        enabled_profiles = [p for p in profiles if p.get("enabled", True)]
+        if not enabled_profiles:
             self.quiz_open = True
             self.quiz_loading = False
             self.quiz_loading_more = False
@@ -1108,35 +1106,80 @@ class Pomodoro:
             self.quiz_index = 0
             self.quiz_answers = {}
             self.quiz_completed = False
-            self.quiz_error = "No flashcards from the selected session(s) match your Quiz filter."
+            self.quiz_error = "No active quiz profiles. Add or enable one in Settings \u2192 Quiz."
             self.push()
             return
 
-        recycled, uncovered_nids, need_min, need_max = self.quiz_bank.plan_quiz_session(
-            pool_nids, force_new=force_new
-        )
-        uncovered_notes: list[dict] = []
-        if uncovered_nids and getattr(mw, "col", None) is not None:
-            for nid in uncovered_nids:
-                try:
-                    note = mw.col.get_note(nid)
-                    payload = quiz.extract_note_payload(note)
-                    if payload:
-                        uncovered_notes.append(payload)
-                except Exception:
-                    continue
+        col = getattr(mw, "col", None)
+        find_fn = col.find_notes if col is not None else (lambda _q: [])
+        try:
+            groups = quiz.partition_notes_by_profiles(pool_nids, enabled_profiles, find_fn)
+        except Exception as err:
+            self.quiz_open = True
+            self.quiz_loading = False
+            self.quiz_loading_more = False
+            self.quiz_items = []
+            self.quiz_completed = False
+            self.quiz_error = f"Invalid filter query: {err}"
+            self.push()
+            return
+
+        if not pool_nids or not groups:
+            self.quiz_open = True
+            self.quiz_loading = False
+            self.quiz_loading_more = False
+            self.quiz_items = []
+            self.quiz_index = 0
+            self.quiz_answers = {}
+            self.quiz_completed = False
+            self.quiz_error = "No flashcards from the selected session(s) match your active Quiz profile(s)."
+            self.push()
+            return
+
+        all_recycled: list[dict] = []
+        seen_recycled_ids: set[str] = set()
+        tasks: list[tuple[dict, list[dict], int, int]] = []
+
+        for prof, group_nids in groups:
+            recycled_g, uncovered_nids_g, need_min_g, need_max_g = self.quiz_bank.plan_quiz_session(
+                group_nids, force_new=force_new
+            )
+            for item in recycled_g:
+                qid = str(item.get("id") or "")
+                if qid not in seen_recycled_ids:
+                    seen_recycled_ids.add(qid)
+                    all_recycled.append(item)
+
+            uncovered_notes_g: list[dict] = []
+            if uncovered_nids_g and col is not None:
+                for nid in uncovered_nids_g:
+                    try:
+                        note = col.get_note(nid)
+                        payload = quiz.extract_note_payload(note)
+                        if payload:
+                            uncovered_notes_g.append(payload)
+                    except Exception:
+                        continue
+            if uncovered_notes_g and need_max_g > 0:
+                adj_min = min(need_min_g, len(uncovered_notes_g))
+                adj_max = min(need_max_g, len(uncovered_notes_g))
+                tasks.append((prof, uncovered_notes_g, adj_min, adj_max))
 
         self.quiz_gen_id += 1
         gen_id = self.quiz_gen_id
         self.quiz_open = True
         self.quiz_error = ""
-        presented = [quiz.shuffle_quiz_options(q) for q in recycled]
+        self.quiz_regenerating_id = ""
+        if self.quiz_regen_modal_open:
+            self.quiz_regen_modal_open = False
+            _sync_reviewer_lock()
+        presented = [quiz.shuffle_quiz_options(q) for q in all_recycled]
         self.quiz_items = quiz.shuffle_quizzes(presented)
         self.quiz_index = 0
         self.quiz_answers = {}
         self.quiz_completed = False
 
-        if not uncovered_notes or need_max <= 0:
+        if not tasks:
             self.quiz_loading = False
             self.quiz_loading_more = False
             if not self.quiz_items:
@@ -1144,38 +1187,55 @@ class Pomodoro:
             self.push()
             return
 
-        adj_min = min(need_min, len(uncovered_notes))
-        adj_max = min(need_max, len(uncovered_notes))
-        self.quiz_loading = len(recycled) == 0
-        self.quiz_loading_more = len(recycled) > 0
+        self.quiz_loading = len(all_recycled) == 0
+        self.quiz_loading_more = len(all_recycled) > 0
         self.push()
 
         preset = str(c.get("quiz_llm_preset") or "openrouter")
         base_url = str(c.get("quiz_llm_base_url") or "")
         api_key = str(c.get("quiz_llm_api_key") or "")
         model = str(c.get("quiz_llm_model") or "")
-        base_prompt = str(c.get("quiz_prompt") or "")
-        language = str(c.get("quiz_language") or "it")
         structured = bool(c.get("quiz_llm_structured_output"))
+        critique_pass = bool(c.get("quiz_critique_enabled", False))
+
+        def _run_task(task: tuple[dict, list[dict], int, int]) -> list[dict]:
+            prof, notes_list, t_min, t_max = task
+            res = quiz.generate_quizzes_for_notes(
+                notes_list,
+                t_min,
+                t_max,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                base_prompt=str(prof.get("prompt") or ""),
+                language=str(prof.get("language") or "it"),
+                preset=preset,
+                structured_output=structured,
+                critique_pass=critique_pass,
+            )
+            for q_item in res:
+                q_item["profile_id"] = prof["id"]
+            return res
 
         def worker() -> None:
             generated: list[dict] = []
-            err_msg = ""
-            try:
-                generated = quiz.generate_quizzes_for_notes(
-                    uncovered_notes,
-                    adj_min,
-                    adj_max,
-                    base_url=base_url,
-                    api_key=api_key,
-                    model=model,
-                    base_prompt=base_prompt,
-                    language=language,
-                    preset=preset,
-                    structured_output=structured,
-                )
-            except Exception as exc:
-                err_msg = str(exc)
+            errs: list[str] = []
+            if len(tasks) == 1:
+                try:
+                    generated.extend(_run_task(tasks[0]))
+                except Exception as exc:
+                    errs.append(str(exc))
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
+                    fut_map = {pool.submit(_run_task, t): t[0]["name"] for t in tasks}
+                    for fut in concurrent.futures.as_completed(fut_map):
+                        pname = fut_map[fut]
+                        try:
+                            generated.extend(fut.result())
+                        except Exception as exc:
+                            errs.append(f"{pname}: {exc}")
+
+            err_msg = "; ".join(errs)
 
             def finish() -> None:
                 self._on_quiz_generated(gen_id, generated, err_msg)
@@ -1190,12 +1250,7 @@ class Pomodoro:
             return
         self.quiz_loading = False
         self.quiz_loading_more = False
-        if err_msg:
-            if not self.quiz_items:
-                self.quiz_error = err_msg
-            else:
-                tooltip(f"Could not generate additional quizzes: {err_msg}", period=2800)
-        elif saved:
+        if saved:
             new_items = quiz.shuffle_quizzes(saved)
             if self.quiz_items:
                 keep = max(0, min(len(self.quiz_items), self.quiz_index + 1))
@@ -1203,8 +1258,147 @@ class Pomodoro:
                 self.quiz_items = self.quiz_items[:keep] + quiz.shuffle_quizzes(tail)
             else:
                 self.quiz_items = new_items
-        elif not self.quiz_items:
+        if err_msg:
+            if not self.quiz_items:
+                self.quiz_error = err_msg
+            else:
+                tooltip(f"Could not generate additional quizzes: {err_msg}", period=2800)
+        elif not saved and not self.quiz_items:
             self.quiz_error = "No quizzes were returned by the model."
+        self.push()
+
+    def _resolve_profile_for_quiz(self, item: dict, c: dict) -> dict:
+        profiles = quiz.get_quiz_profiles(c)
+        pid = str(item.get("profile_id") or "")
+        if pid:
+            for p in profiles:
+                if p["id"] == pid:
+                    return p
+        enabled = [p for p in profiles if p.get("enabled", True)]
+        nids = [int(n) for n in (item.get("note_ids") or [])]
+        col = getattr(mw, "col", None)
+        if nids and enabled and col is not None:
+            try:
+                groups = quiz.partition_notes_by_profiles(nids, enabled, col.find_notes)
+                if groups:
+                    return groups[0][0]
+            except Exception:
+                pass
+        if enabled:
+            return enabled[0]
+        if profiles:
+            return profiles[0]
+        return quiz.normalize_quiz_profile(
+            {
+                "id": "qp_default",
+                "name": "Default",
+                "enabled": True,
+                "language": c.get("quiz_language") or "it",
+                "prompt": c.get("quiz_prompt") or "",
+                "scope": c.get("quiz_filter_scope") or "all",
+                "query": c.get("quiz_filter_query") or "",
+            }
+        )
+
+    def delete_and_regenerate_quiz(self, quiz_id: str, feedback: str = "") -> None:
+        if self.quiz_regen_modal_open:
+            self.quiz_regen_modal_open = False
+            _sync_reviewer_lock()
+        if not self.quiz_open or self.quiz_regenerating_id:
+            return
+        target = next((q for q in self.quiz_items if q["id"] == quiz_id), None)
+        if target is None:
+            return
+        col = getattr(mw, "col", None)
+        source_notes: list[dict] = []
+        if col is not None:
+            for nid in target.get("note_ids") or []:
+                try:
+                    note = col.get_note(int(nid))
+                    payload = quiz.extract_note_payload(note)
+                    if payload:
+                        source_notes.append(payload)
+                except Exception:
+                    continue
+        if not source_notes:
+            tooltip("No linked flashcards found for this question.", period=3000)
+            self.push()
+            return
+
+        c = conf()
+        prof = self._resolve_profile_for_quiz(target, c)
+        preset = str(c.get("quiz_llm_preset") or "openrouter")
+        base_url = str(c.get("quiz_llm_base_url") or "")
+        api_key = str(c.get("quiz_llm_api_key") or "")
+        model = str(c.get("quiz_llm_model") or "")
+        structured = bool(c.get("quiz_llm_structured_output"))
+        critique_pass = bool(c.get("quiz_critique_enabled", False))
+
+        self.quiz_regenerating_id = quiz_id
+        gen_id = self.quiz_gen_id
+        target_copy = dict(target)
+        prof_id = prof["id"]
+        prof_prompt = str(prof.get("prompt") or "")
+        prof_lang = str(prof.get("language") or "it")
+        self.push()
+
+        def worker() -> None:
+            new_item: dict | None = None
+            err_msg = ""
+            try:
+                new_item = quiz.regenerate_single_quiz(
+                    source_notes,
+                    target_copy,
+                    feedback=feedback,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    base_prompt=prof_prompt,
+                    language=prof_lang,
+                    preset=preset,
+                    structured_output=structured,
+                    critique_pass=critique_pass,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+
+            def finish() -> None:
+                self._on_single_quiz_regenerated(gen_id, quiz_id, prof_id, new_item, err_msg)
+
+            _run_on_main(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_single_quiz_regenerated(
+        self,
+        gen_id: int,
+        old_quiz_id: str,
+        profile_id: str,
+        new_item: dict | None,
+        err_msg: str,
+    ) -> None:
+        if self.quiz_regenerating_id == old_quiz_id:
+            self.quiz_regenerating_id = ""
+        if gen_id != self.quiz_gen_id or not self.quiz_open:
+            return
+        if err_msg or not new_item:
+            tooltip(
+                f"Could not regenerate question: {err_msg or 'No question returned'}",
+                period=3500,
+            )
+            self.push()
+            return
+
+        new_item["profile_id"] = profile_id
+        self.quiz_bank.delete_items([old_quiz_id])
+        saved_list = self.quiz_bank.add_items([new_item])
+        if saved_list:
+            replacement = saved_list[0]
+            self.quiz_answers.pop(old_quiz_id, None)
+            for idx, q in enumerate(self.quiz_items):
+                if q["id"] == old_quiz_id:
+                    self.quiz_items[idx] = replacement
+                    break
         self.push()
 
     def answer_quiz(self, quiz_id: str, opt_idx: int) -> None:
@@ -1268,6 +1462,10 @@ class Pomodoro:
         self.quiz_open = False
         self.quiz_loading = False
         self.quiz_loading_more = False
+        self.quiz_regenerating_id = ""
+        if self.quiz_regen_modal_open:
+            self.quiz_regen_modal_open = False
+            _sync_reviewer_lock()
         self._resume_from_quiz()
         self.push()
 
@@ -1300,37 +1498,63 @@ class Pomodoro:
         show_ready = bool(c.get("quiz_badge_ready", True))
         show_gen = bool(c.get("quiz_badge_generate", True))
         if not show_ready and not show_gen:
-            return {"show_ready": False, "show_generate": False, "session_nids": {}, "unanswered_bank": []}
+            return {
+                "show_ready": False,
+                "show_generate": False,
+                "session_nids": {},
+                "unanswered_bank": [],
+                "nid_profiles": {},
+            }
 
-        allowed: set[int] | None = None
-        scope = c.get("quiz_filter_scope") or "all"
-        query = (c.get("quiz_filter_query") or "").strip()
-        if scope == "query" and query and getattr(mw, "col", None) is not None:
-            try:
-                allowed = {int(nid) for nid in mw.col.find_notes(query)}
-            except Exception:
-                allowed = set()
+        enabled_profiles = [
+            p for p in quiz.get_quiz_profiles(c) if p.get("enabled", True)
+        ]
 
-        session_nids: dict[str, list[int]] = {}
+        raw_session_nids: dict[str, list[int]] = {}
+        all_nids: list[int] = []
+        seen_all: set[int] = set()
         for entry in self.today_log[-16:]:
             num_key = str(int(entry.get("num") or 0))
             nids: list[int] = []
             seen: set[int] = set()
             for raw_id in entry.get("note_ids") or []:
                 v = int(raw_id)
-                if v not in seen and (allowed is None or v in allowed):
+                if v not in seen:
                     seen.add(v)
                     nids.append(v)
-            session_nids[num_key] = nids
+                if v not in seen_all:
+                    seen_all.add(v)
+                    all_nids.append(v)
+            raw_session_nids[num_key] = nids
         if not self.today_log and self.session.note_ids:
             nids_cur: list[int] = []
             seen_cur: set[int] = set()
             for raw_id in self.session.note_ids:
                 v = int(raw_id)
-                if v not in seen_cur and (allowed is None or v in allowed):
+                if v not in seen_cur:
                     seen_cur.add(v)
                     nids_cur.append(v)
-            session_nids["current"] = nids_cur
+                if v not in seen_all:
+                    seen_all.add(v)
+                    all_nids.append(v)
+            raw_session_nids["current"] = nids_cur
+
+        col = getattr(mw, "col", None)
+        find_fn = col.find_notes if col is not None else (lambda _q: [])
+        nid_profiles: dict[str, str] = {}
+        if all_nids and enabled_profiles:
+            try:
+                groups = quiz.partition_notes_by_profiles(all_nids, enabled_profiles, find_fn)
+                for prof, matched in groups:
+                    pid = prof["id"]
+                    for nid in matched:
+                        nid_profiles[str(nid)] = pid
+            except Exception:
+                nid_profiles = {}
+
+        session_nids: dict[str, list[int]] = {}
+        for k, nlist in raw_session_nids.items():
+            session_nids[k] = [nid for nid in nlist if str(nid) in nid_profiles]
 
         unanswered_bank = [
             list(q.get("note_ids") or [])
@@ -1342,6 +1566,7 @@ class Pomodoro:
             "show_generate": show_gen,
             "session_nids": session_nids,
             "unanswered_bank": unanswered_bank,
+            "nid_profiles": nid_profiles,
         }
 
     def _quiz_payload(self) -> dict | None:
@@ -1367,11 +1592,15 @@ class Pomodoro:
                 "chosen": chosen,
                 "explanation": cur["explanation"] if chosen is not None else "",
                 "note_ids": cur["note_ids"] if chosen is not None else [],
+                "can_regen": bool(cur.get("note_ids")),
             }
         return {
             "open": True,
             "loading": self.quiz_loading,
             "loading_more": self.quiz_loading_more,
+            "regenerating": bool(
+                self.quiz_regenerating_id and cur is not None and cur["id"] == self.quiz_regenerating_id
+            ),
             "error": self.quiz_error,
             "index": idx,
             "total": len(self.quiz_items),
@@ -2362,6 +2591,17 @@ def on_js_message(handled, message: str, context):
         qid = parts[2]
         QTimer.singleShot(0, lambda q=qid: pomo.delete_quiz(q))
         return (True, None)
+    if cmd == "quizregenmodal" and len(parts) >= 3:
+        pomo.quiz_regen_modal_open = parts[2] == "1"
+        _sync_reviewer_lock()
+        return (True, None)
+    if message.startswith("steadypomo:quizdelregen:"):
+        raw_parts = message.split(":", 3)
+        qid = raw_parts[2] if len(raw_parts) > 2 else ""
+        fb = urllib.parse.unquote(raw_parts[3]) if len(raw_parts) > 3 else ""
+        if qid:
+            QTimer.singleShot(0, lambda q=qid, f=fb: pomo.delete_and_regenerate_quiz(q, f))
+        return (True, None)
     if cmd == "quiznote" and len(parts) >= 3:
         try:
             nid = int(parts[2])
@@ -2890,6 +3130,211 @@ class TelegramBotDialog(QDialog):
 
 QUIZ_TAB_INDEX = 4
 LOG_TAB_INDEX = 8
+
+
+class QuizProfileDialog(QDialog):
+    """Modal editor for a single Quiz profile (name, enabled, language, prompt, and query)."""
+
+    def __init__(
+        self,
+        profile: dict | None,
+        existing_profiles: list[dict],
+        index: int = 1,
+        parent=None,
+    ) -> None:
+        super().__init__(parent or mw)
+        self.setWindowTitle("Quiz Profile")
+        self.setMinimumSize(540, 580)
+        self.resize(580, 660)
+        self._existing_profiles = [dict(p) for p in (existing_profiles or [])]
+        data = quiz.normalize_quiz_profile(profile or {}, index)
+        if profile is None or not str((profile or {}).get("id") or "").strip():
+            used_ids = {str(p.get("id") or "") for p in self._existing_profiles}
+            n = index
+            while f"qp_{n}" in used_ids:
+                n += 1
+            data["id"] = f"qp_{n}"
+            if not profile:
+                data["name"] = f"Profile {n}"
+        self._profile_id = data["id"]
+        self._orig_id = data["id"] if profile is not None else None
+        self._result: dict = data
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(10)
+
+        self.profile_enabled = QCheckBox("Enable this quiz profile")
+        self.profile_enabled.setChecked(bool(data.get("enabled", True)))
+        outer.addWidget(self.profile_enabled)
+
+        body = QWidget()
+        form = _setup_form(body, margins=(4, 4, 4, 4))
+
+        self.profile_name = QLineEdit(data.get("name") or f"Profile {index}")
+        self.profile_name.setPlaceholderText("e.g. USMLE, Bioimmagini")
+        form.addRow("Profile name", self.profile_name)
+
+        form.addRow(_section_heading("Prompt & language", top_margin=6))
+
+        self.profile_language = QComboBox()
+        for label, val in quiz.QUIZ_LANGUAGES:
+            self.profile_language.addItem(label, val)
+        self.profile_language.setCurrentIndex(
+            max(0, self.profile_language.findData(data.get("language") or "it"))
+        )
+        form.addRow("Quiz language", self.profile_language)
+
+        prompt_txt = (data.get("prompt") or "").strip() or quiz.DEFAULT_QUIZ_PROMPT
+        self.profile_prompt = _CompactTextEdit(prompt_txt, height=110)
+        form.addRow("System prompt", self.profile_prompt)
+
+        p_btn_row = QWidget()
+        p_lay = QHBoxLayout(p_btn_row)
+        p_lay.setContentsMargins(0, 0, 0, 0)
+        self.restore_btn = QPushButton("Restore default prompt")
+        self.restore_btn.clicked.connect(
+            lambda: self.profile_prompt.setPlainText(quiz.DEFAULT_QUIZ_PROMPT)
+        )
+        p_lay.addWidget(self.restore_btn)
+        p_lay.addStretch(1)
+        form.addRow("", p_btn_row)
+        form.addRow(
+            _note_label(
+                "Fixed rules stay at the top for prompt caching; selected note IDs, note text, "
+                "and target question count (N/2 to N) are appended at the bottom."
+            )
+        )
+
+        form.addRow(_section_heading("Deck & card filter", top_margin=6))
+
+        self.profile_scope = QComboBox()
+        self.profile_scope.addItem("All reviewed cards in session", "all")
+        self.profile_scope.addItem("Custom Anki search query", "query")
+        self.profile_scope.setCurrentIndex(
+            max(0, self.profile_scope.findData(data.get("scope") or "all"))
+        )
+        form.addRow("Card pool", self.profile_scope)
+
+        self.profile_query = QLineEdit(data.get("query") or "")
+        self.profile_query.setPlaceholderText(
+            'e.g. deck:Medicina::USMLE OR "deck:Patologia generale"'
+        )
+        form.addRow("Custom query", self.profile_query)
+
+        self.query_status = _note_label("")
+        form.addRow("", self.query_status)
+
+        outer.addWidget(_scrollable_tab(body), 1)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        outer.addWidget(buttons)
+
+        self._check_timer = QTimer(self)
+        self._check_timer.setSingleShot(True)
+        self._check_timer.setInterval(1000)
+        self._check_timer.timeout.connect(self._run_query_check)
+
+        self.profile_scope.currentIndexChanged.connect(self._on_scope_or_enabled_changed)
+        self.profile_enabled.toggled.connect(self._on_scope_or_enabled_changed)
+        self.profile_query.textChanged.connect(self._on_query_text_changed)
+
+        self._sync_query_field()
+        self._run_query_check()
+
+    def _sync_query_field(self) -> None:
+        is_query = self.profile_scope.currentData() == "query"
+        self.profile_query.setEnabled(is_query)
+
+    def _on_scope_or_enabled_changed(self, *_args) -> None:
+        self._sync_query_field()
+        self._check_timer.stop()
+        self._run_query_check()
+
+    def _on_query_text_changed(self, *_args) -> None:
+        if self.profile_scope.currentData() != "query":
+            self._check_timer.stop()
+            return
+        self.query_status.setStyleSheet("")
+        self.query_status.setText("Checking query…")
+        self._check_timer.start()
+
+    def _candidate_dict(self) -> dict:
+        return quiz.normalize_quiz_profile(
+            {
+                "id": self._profile_id,
+                "name": self.profile_name.text().strip() or "Profile",
+                "enabled": self.profile_enabled.isChecked(),
+                "language": self.profile_language.currentData() or "it",
+                "prompt": self.profile_prompt.toPlainText().strip(),
+                "scope": self.profile_scope.currentData() or "all",
+                "query": self.profile_query.text().strip(),
+            }
+        )
+
+    @staticmethod
+    def _format_conflicts(conflicts: list[dict]) -> str:
+        all_c = [c for c in conflicts if c.get("all_conflict")]
+        if all_c:
+            names = ", ".join(f"'{c['name']}'" for c in all_c[:3])
+            return f"Cannot use 'All reviewed cards' while {names} is enabled."
+        parts = [f"'{c['name']}' ({c['overlap']} notes)" for c in conflicts[:3]]
+        more = f" (+{len(conflicts) - 3} more)" if len(conflicts) > 3 else ""
+        return "Overlaps with " + ", ".join(parts) + more
+
+    def _run_query_check(self) -> tuple[bool, str]:
+        cand = self._candidate_dict()
+        col = getattr(mw, "col", None)
+        if col is None:
+            self.query_status.setStyleSheet("")
+            self.query_status.setText("Collection unavailable; query will be checked when open.")
+            return True, ""
+        try:
+            count, conflicts = quiz.check_profile_overlaps(
+                cand, self._existing_profiles, col.find_notes, exclude_id=self._orig_id
+            )
+        except Exception as err:
+            msg = f"Invalid query: {err}"
+            self.query_status.setStyleSheet("color: #c4705a;")
+            self.query_status.setText(msg)
+            return False, msg
+
+        if conflicts:
+            msg = self._format_conflicts(conflicts)
+            if cand["scope"] == "query":
+                msg = f"Matches {count} notes · {msg}"
+            self.query_status.setStyleSheet("color: #c4705a;")
+            self.query_status.setText(msg)
+            return False, msg
+
+        suffix = "No overlaps" if cand["enabled"] else "profile disabled"
+        self.query_status.setStyleSheet("color: #4d8257;")
+        self.query_status.setText(f"Matches {count} notes · {suffix}")
+        return True, ""
+
+    def _on_accept(self) -> None:
+        self._check_timer.stop()
+        ok, err_msg = self._run_query_check()
+        if not ok:
+            QMessageBox.warning(self, "Quiz profile conflict", err_msg)
+            return
+        self._result = self._candidate_dict()
+        self.accept()
+
+    def reject(self) -> None:
+        self._check_timer.stop()
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._check_timer.stop()
+        super().closeEvent(event)
+
+    def result_profile(self) -> dict:
+        return dict(self._result)
 
 
 class QuizEditDialog(QDialog):
@@ -3640,50 +4085,62 @@ class SettingsDialog(QDialog):
         self.quiz_badge_generate.setChecked(bool(c.get("quiz_badge_generate", True)))
         form.addRow(self.quiz_badge_generate)
 
-        form.addRow(_section_heading("Prompt & language", top_margin=4))
+        form.addRow(_section_heading("Quiz profiles", top_margin=4))
 
-        self.quiz_language = QComboBox()
-        for label, val in quiz.QUIZ_LANGUAGES:
-            self.quiz_language.addItem(label, val)
-        self.quiz_language.setCurrentIndex(
-            max(0, self.quiz_language.findData(c.get("quiz_language") or "it"))
+        self.quiz_profiles: list[dict] = quiz.get_quiz_profiles(c)
+        profiles_wrap = QWidget()
+        pw_lay = QVBoxLayout(profiles_wrap)
+        pw_lay.setContentsMargins(0, 0, 0, 0)
+        pw_lay.setSpacing(6)
+
+        self.quiz_profiles_table = QTableWidget(0, 5)
+        self.quiz_profiles_table.setHorizontalHeaderLabels(
+            ["On", "Profile", "Language", "Card pool / Query", "Prompt"]
         )
-        form.addRow("Quiz language", self.quiz_language)
+        self.quiz_profiles_table.setAlternatingRowColors(True)
+        self.quiz_profiles_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.quiz_profiles_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.quiz_profiles_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.quiz_profiles_table.verticalHeader().setVisible(False)
+        self.quiz_profiles_table.setShowGrid(False)
+        self.quiz_profiles_table.setMinimumHeight(135)
+        self.quiz_profiles_table.setMaximumHeight(185)
+        qhdr = self.quiz_profiles_table.horizontalHeader()
+        qhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        qhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        qhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        qhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        qhdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        qhdr.setStretchLastSection(False)
+        self.quiz_profiles_table.cellDoubleClicked.connect(
+            lambda _r, col: self._edit_quiz_profile() if col > 0 else None
+        )
+        self.quiz_profiles_table.itemSelectionChanged.connect(self._sync_quiz_profile_buttons)
+        pw_lay.addWidget(self.quiz_profiles_table)
 
-        prompt_txt = (c.get("quiz_prompt") or "").strip() or quiz.DEFAULT_QUIZ_PROMPT
-        self.quiz_prompt = _CompactTextEdit(prompt_txt, height=130)
-        form.addRow("System prompt", self.quiz_prompt)
-
-        prompt_btn_row = QWidget()
-        pb_lay = QHBoxLayout(prompt_btn_row)
+        p_btns = QWidget()
+        pb_lay = QHBoxLayout(p_btns)
         pb_lay.setContentsMargins(0, 0, 0, 0)
-        self.quiz_restore_btn = QPushButton("Restore default prompt")
-        self.quiz_restore_btn.clicked.connect(self._restore_quiz_prompt)
-        pb_lay.addWidget(self.quiz_restore_btn)
+        pb_lay.setSpacing(6)
+        self.quiz_prof_add_btn = QPushButton("Add profile…")
+        self.quiz_prof_add_btn.clicked.connect(self._add_quiz_profile)
+        self.quiz_prof_edit_btn = QPushButton("Edit…")
+        self.quiz_prof_edit_btn.clicked.connect(self._edit_quiz_profile)
+        self.quiz_prof_remove_btn = QPushButton("Remove")
+        self.quiz_prof_remove_btn.clicked.connect(self._remove_quiz_profile)
+        pb_lay.addWidget(self.quiz_prof_add_btn)
+        pb_lay.addWidget(self.quiz_prof_edit_btn)
+        pb_lay.addWidget(self.quiz_prof_remove_btn)
         pb_lay.addStretch(1)
-        form.addRow("", prompt_btn_row)
-        form.addRow(
+        pw_lay.addWidget(p_btns)
+
+        pw_lay.addWidget(
             _note_label(
-                "Fixed rules stay at the top for prompt caching; selected note IDs, note text, "
-                "and target question count (N/2 to N) are appended at the bottom."
+                "Double-click a profile (or select and click Edit…) to edit its query, language, and prompt. "
+                "Active profiles cannot overlap; if notes match multiple profiles later, the top row wins."
             )
         )
-
-        form.addRow(_section_heading("Deck & card filter"))
-
-        self.quiz_filter_scope = QComboBox()
-        self.quiz_filter_scope.addItem("All reviewed cards in session", "all")
-        self.quiz_filter_scope.addItem("Custom Anki search query", "query")
-        self.quiz_filter_scope.setCurrentIndex(
-            max(0, self.quiz_filter_scope.findData(c.get("quiz_filter_scope") or "all"))
-        )
-        form.addRow("Card pool", self.quiz_filter_scope)
-
-        self.quiz_filter_query = QLineEdit(c.get("quiz_filter_query") or "")
-        self.quiz_filter_query.setPlaceholderText(
-            'e.g. "deck:AnKing Step Deck" OR "deck:Patologia generale" -is:suspended'
-        )
-        form.addRow("Custom query", self.quiz_filter_query)
+        form.addRow(profiles_wrap)
 
         form.addRow(_section_heading("LLM model"))
 
@@ -3746,6 +4203,12 @@ class SettingsDialog(QDialog):
         self.quiz_llm_structured.setChecked(bool(c.get("quiz_llm_structured_output")))
         form.addRow(self.quiz_llm_structured)
 
+        self.quiz_critique = QCheckBox(
+            "Run automatic AI critique & revise pass (2nd LLM call, slower but higher quality)"
+        )
+        self.quiz_critique.setChecked(bool(c.get("quiz_critique_enabled", False)))
+        form.addRow(self.quiz_critique)
+
         self.quiz_llm_status = _note_label()
         form.addRow("", self.quiz_llm_status)
 
@@ -3766,8 +4229,8 @@ class SettingsDialog(QDialog):
         outer.addStretch(1)
 
         self.quiz_enabled.toggled.connect(self._sync_quiz_widgets)
-        self.quiz_filter_scope.currentIndexChanged.connect(self._sync_quiz_widgets)
         self.quiz_llm_preset.currentIndexChanged.connect(self._on_quiz_preset_changed)
+        self._refresh_quiz_profiles_table()
         return w
 
     def _sync_quiz_widgets(self, *_args) -> None:
@@ -3777,13 +4240,120 @@ class SettingsDialog(QDialog):
         on = cover and self.quiz_enabled.isChecked()
         self.quiz_enabled.setEnabled(cover)
         self.quiz_body.setEnabled(on)
-        if hasattr(self, "quiz_filter_query"):
-            self.quiz_filter_query.setEnabled(
-                on and (self.quiz_filter_scope.currentData() == "query")
-            )
+        self._sync_quiz_profile_buttons()
 
-    def _restore_quiz_prompt(self) -> None:
-        self.quiz_prompt.setPlainText(quiz.DEFAULT_QUIZ_PROMPT)
+    def _refresh_quiz_profiles_table(self, select_row: int | None = None) -> None:
+        if not hasattr(self, "quiz_profiles_table"):
+            return
+        lang_labels = {val: lbl for lbl, val in quiz.QUIZ_LANGUAGES}
+        self.quiz_profiles_table.setRowCount(len(self.quiz_profiles))
+        for row, raw_p in enumerate(self.quiz_profiles):
+            p = quiz.normalize_quiz_profile(raw_p, row + 1)
+            self.quiz_profiles[row] = p
+
+            cb_wrap = QWidget()
+            cb_lay = QHBoxLayout(cb_wrap)
+            cb_lay.setContentsMargins(0, 0, 0, 0)
+            cb_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            cb = QCheckBox()
+            cb.setChecked(bool(p.get("enabled", True)))
+            cb.toggled.connect(lambda checked, r=row, box=cb: self._toggle_quiz_profile_enabled(r, checked, box))
+            cb_lay.addWidget(cb)
+            self.quiz_profiles_table.setCellWidget(row, 0, cb_wrap)
+
+            lang_txt = lang_labels.get(p["language"], p["language"])
+            pool_txt = "All reviewed cards" if p["scope"] == "all" else (p["query"] or "(empty query)")
+            prompt_src = p["prompt"] or "(Default NBME prompt)"
+            prompt_preview = " ".join(prompt_src.split())
+            if len(prompt_preview) > 56:
+                prompt_preview = prompt_preview[:55].rstrip() + "…"
+
+            for col, txt in enumerate((p["name"], lang_txt, pool_txt, prompt_preview), start=1):
+                item = QTableWidgetItem(txt)
+                self.quiz_profiles_table.setItem(row, col, item)
+
+        if select_row is not None and 0 <= select_row < len(self.quiz_profiles):
+            self.quiz_profiles_table.selectRow(select_row)
+        self._sync_quiz_profile_buttons()
+
+    def _selected_quiz_profile_row(self) -> int:
+        if not hasattr(self, "quiz_profiles_table") or not self.quiz_profiles_table.selectionModel():
+            return -1
+        rows = self.quiz_profiles_table.selectionModel().selectedRows()
+        return rows[0].row() if rows else -1
+
+    def _sync_quiz_profile_buttons(self) -> None:
+        if not hasattr(self, "quiz_prof_edit_btn"):
+            return
+        row = self._selected_quiz_profile_row()
+        has_sel = 0 <= row < len(self.quiz_profiles)
+        self.quiz_prof_edit_btn.setEnabled(has_sel)
+        self.quiz_prof_remove_btn.setEnabled(has_sel)
+
+    def _toggle_quiz_profile_enabled(self, row: int, checked: bool, box: QCheckBox) -> None:
+        if not (0 <= row < len(self.quiz_profiles)):
+            return
+        if not checked:
+            self.quiz_profiles[row]["enabled"] = False
+            return
+        cand = dict(self.quiz_profiles[row], enabled=True)
+        col = getattr(mw, "col", None)
+        if col is not None:
+            try:
+                _cnt, conflicts = quiz.check_profile_overlaps(
+                    cand, self.quiz_profiles, col.find_notes, exclude_id=cand["id"]
+                )
+            except Exception as err:
+                box.blockSignals(True)
+                box.setChecked(False)
+                box.blockSignals(False)
+                QMessageBox.warning(self, "Invalid quiz profile query", f"Invalid query: {err}")
+                return
+            if conflicts:
+                box.blockSignals(True)
+                box.setChecked(False)
+                box.blockSignals(False)
+                QMessageBox.warning(
+                    self,
+                    "Quiz profile conflict",
+                    QuizProfileDialog._format_conflicts(conflicts),
+                )
+                return
+        self.quiz_profiles[row]["enabled"] = True
+
+    def _add_quiz_profile(self) -> None:
+        dlg = QuizProfileDialog(None, self.quiz_profiles, index=len(self.quiz_profiles) + 1, parent=self)
+        if dlg.exec():
+            self.quiz_profiles.append(dlg.result_profile())
+            self._refresh_quiz_profiles_table(select_row=len(self.quiz_profiles) - 1)
+
+    def _edit_quiz_profile(self) -> None:
+        row = self._selected_quiz_profile_row()
+        if not (0 <= row < len(self.quiz_profiles)):
+            return
+        dlg = QuizProfileDialog(
+            self.quiz_profiles[row], self.quiz_profiles, index=row + 1, parent=self
+        )
+        if dlg.exec():
+            self.quiz_profiles[row] = dlg.result_profile()
+            self._refresh_quiz_profiles_table(select_row=row)
+
+    def _remove_quiz_profile(self) -> None:
+        row = self._selected_quiz_profile_row()
+        if not (0 <= row < len(self.quiz_profiles)):
+            return
+        name = self.quiz_profiles[row].get("name") or f"Profile {row + 1}"
+        ans = QMessageBox.question(
+            self,
+            "Remove quiz profile",
+            f"Remove profile '{name}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self.quiz_profiles.pop(row)
+        next_sel = min(row, len(self.quiz_profiles) - 1) if self.quiz_profiles else None
+        self._refresh_quiz_profiles_table(select_row=next_sel)
 
     def _on_quiz_preset_changed(self, *_args) -> None:
         key = self.quiz_llm_preset.currentData()
@@ -4518,6 +5088,13 @@ class SettingsDialog(QDialog):
     def values(self) -> dict:
         lat, lng = self._location()
         first_bot = self.tg_bots[0] if self.tg_bots else {}
+        norm_profiles = [
+            quiz.normalize_quiz_profile(p, i + 1) for i, p in enumerate(self.quiz_profiles)
+        ]
+        primary_prof = next(
+            (p for p in norm_profiles if p.get("enabled", True)),
+            norm_profiles[0] if norm_profiles else {},
+        )
         return dict(
             card_mode=self.card_mode.isChecked(),
             card_target=self.card_target.value(),
@@ -4601,10 +5178,12 @@ class SettingsDialog(QDialog):
             quiz_enabled=self.quiz_enabled.isChecked(),
             quiz_badge_ready=self.quiz_badge_ready.isChecked(),
             quiz_badge_generate=self.quiz_badge_generate.isChecked(),
-            quiz_language=self.quiz_language.currentData() or "it",
-            quiz_prompt=self.quiz_prompt.toPlainText().strip(),
-            quiz_filter_scope=self.quiz_filter_scope.currentData() or "all",
-            quiz_filter_query=self.quiz_filter_query.text().strip(),
+            quiz_profiles=norm_profiles,
+            quiz_critique_enabled=self.quiz_critique.isChecked(),
+            quiz_language=str(primary_prof.get("language") or "it"),
+            quiz_prompt=str(primary_prof.get("prompt") or ""),
+            quiz_filter_scope=str(primary_prof.get("scope") or "all"),
+            quiz_filter_query=str(primary_prof.get("query") or ""),
             quiz_llm_preset=self.quiz_llm_preset.currentData() or "openrouter",
             quiz_llm_base_url=self.quiz_llm_base_url.text().strip(),
             quiz_llm_api_key=self.quiz_llm_api_key.text().strip(),
@@ -4808,6 +5387,8 @@ def on_state_shortcuts_will_change(state: str, shortcuts: list) -> None:
         if key == " " and callable(fn):
             def _wrap_space(_fn=fn):
                 if pomo.is_break_covered() and not _praying():
+                    if pomo.quiz_regen_modal_open:
+                        return None
                     if pomo.quiz_open:
                         pomo.advance_quiz_on_space()
                     else:

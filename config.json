@@ -96,6 +96,8 @@
   "quiz_prompt": "",
   "quiz_filter_scope": "all",
   "quiz_filter_query": "",
+  "quiz_profiles": null,
+  "quiz_critique_enabled": false,
   "quiz_llm_preset": "openrouter",
   "quiz_llm_base_url": "https://openrouter.ai/api/v1",
   "quiz_llm_api_key": "",

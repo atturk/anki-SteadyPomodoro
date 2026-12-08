@@ -15,7 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime
-from typing import Callable
+from typing import Callable, Iterable
 
 
 LLM_PRESETS = [
@@ -37,11 +37,11 @@ DEFAULT_QUIZ_PROMPT = """You are an expert medical educator, board-certified phy
 Your task is to create high-yield, single-best-answer (SBA) clinical vignette practice questions that help a medical student actively apply the concepts from the provided flashcard notes.
 
 Strictly follow NBME / USMLE Item-Writing Guidelines:
-1. APPLICATION OVER RECALL: Test pathophysiology, mechanisms, diagnosis, interpretation of findings, or next step in management rather than isolated trivia.
+1. APPLICATION OVER RECALL: Require 2-step clinical reasoning whenever possible: present raw clinical findings, vital signs, labs, or physical exam data so the test-taker must infer the underlying diagnosis or mechanism and then select a downstream/upstream consequence, pathophysiology step, or management action. NEVER turn an isolated flashcard fact into a tautological 1st-order recall question.
 2. CLINICAL VIGNETTE: Write a realistic, concise single-paragraph patient scenario (age, sex, setting, chief complaint, history, vitals, physical exam, and lab/imaging findings with reference ranges when relevant). Do not use bullet points inside the vignette.
 3. CLOSED, FOCUSED LEAD-IN: End the stem with a clear, closed question (e.g., "Which of the following is the most likely diagnosis?" or "Which pharmacotherapy should be initiated immediately?").
 4. FIVE HOMOGENEOUS OPTIONS (A-E): Provide exactly 5 short, parallel options (1-6 words each). Only one option is clearly the single best answer.
-5. PLAUSIBLE DISTRACTORS & NO TECHNICAL FLAWS: Incorrect options must reflect realistic differentials or common clinical misconceptions. Avoid absolute terms ("always", "never"), grammatical cues, convergence clues, or making the correct answer noticeably longer than distractors.
+5. PLAUSIBLE DISTRACTORS & NO TECHNICAL FLAWS: Incorrect options must reflect realistic differentials or common clinical misconceptions. Avoid absolute terms ("always", "never"), grammatical cues, convergence clues, or making the correct answer noticeably longer than distractors. Strictly avoid word repeats / clang cues / stem giveaways: NEVER repeat a key term, root word, or direct synonym of the correct answer inside the vignette or lead-in, and NEVER state in an imaging/lab line the exact entity or mechanism being asked for.
 6. FLEXIBLE SYNTHESIS: You do NOT have to write one question per note. If multiple notes are related, synthesize them into 1-2 integrated clinical questions. If notes are unrelated, write distinct questions.
 7. CONCISE UNIFIED EXPLANATION: Provide a single explanation (<1000 characters) clearly explaining why the correct answer is right and briefly why each of the other four options is wrong.
 8. ACCURATE NOTE ATTRIBUTION: Attach the exact `note_ids` from the provided pool that represent the underlying theory tested by each question. NEVER invent or alter Note IDs.
@@ -50,7 +50,7 @@ Quality Question Example (style reference):
 Stem: "A 68-year-old man presents to the emergency department with severe dyspnea, peripheral edema, and abdominal distention. On examination, he appears diaphoretic and tachypneic with bilateral crackles on auscultation. Blood pressure is 80/50 mmHg, heart rate is 110/min, and SpO2 is 88% on room air. Which pharmacotherapy should be initiated immediately?"
 Options: ["Metoprolol", "Digoxin", "Furosemide", "Morphine", "Amlodipine"]
 Correct: index 2 (Furosemide)
-Explanation: "C) Correct: In acute decompensated heart failure/cardiogenic shock with volume overload and pulmonary congestion, a loop diuretic (furosemide) rapidly reduces preload and relieves congestion. A) Metoprolol is used in chronic stable HFrEF, not acute decompensation. B) Digoxin aids rate control or chronic symptoms, not acute congestion. D) Morphine is not first-line for volume overload. E) Amlodipine does not relieve acute fluid overload and can worsen hypotension."
+Explanation: "In acute decompensated heart failure with volume overload and pulmonary congestion, a loop diuretic (Furosemide) rapidly reduces preload and relieves congestion. Metoprolol is used in chronic stable HFrEF rather than acute decompensation. Digoxin aids rate control or chronic symptoms, not acute congestion. Morphine is not first-line for volume overload. Amlodipine does not relieve acute fluid overload and can worsen hypotension."
 """
 
 _LANGUAGE_INSTRUCTIONS = {
@@ -242,6 +242,76 @@ def build_repair_prompt(broken: list[tuple[int, dict]], notes: list[dict]) -> tu
         f"Valid Note IDs: {valid_ids}\n\n"
         f"QUESTIONS NEEDING VALID NOTE IDS:\n\n" + "\n".join(q_lines) + "\n\n"
         f"AVAILABLE NOTES POOL:\n\n" + "\n\n---\n\n".join(note_lines)
+    )
+    return sys_msg, user_msg
+
+
+def build_single_regen_prompt(notes: list[dict], rejected_quiz: dict, feedback: str = "") -> str:
+    """Builds a targeted user prompt to replace a single rejected quiz using only its linked notes."""
+    opts = list(rejected_quiz.get("options") or [])
+    try:
+        cidx = int(rejected_quiz.get("correct_index", 0))
+    except (TypeError, ValueError):
+        cidx = 0
+    correct_txt = opts[cidx] if 0 <= cidx < len(opts) else ""
+    opts_formatted = "\n".join(f"- {o}" for o in opts)
+    fb = (feedback or "").strip()
+    fb_block = (
+        f"\nSTUDENT FEEDBACK / REVISION INSTRUCTIONS:\n{fb}\n"
+        if fb
+        else "\nSTUDENT FEEDBACK / REVISION INSTRUCTIONS:\nNone provided — write a substantially different, higher-quality question avoiding the rejected draft's angle and any giveaways.\n"
+    )
+    blocks = [f"[Note ID: {int(item['nid'])}]\n{item['text']}" for item in notes]
+    joined = "\n\n---\n\n".join(blocks)
+    return (
+        "Generate 1 brand-new practice question replacing the rejected draft below.\n"
+        "Use ONLY the Note IDs shown below in `note_ids`.\n"
+        "Do NOT repeat the rejected question, scenario, or flaw. Strictly eliminate any word repeats, clang cues, or stem giveaways.\n\n"
+        f"REJECTED DRAFT:\nStem: {rejected_quiz.get('question', '')}\n"
+        f"Options:\n{opts_formatted}\n"
+        f"Previous correct option: {correct_txt}\n"
+        f"{fb_block}\n"
+        f"FLASHCARD NOTES POOL ({len(notes)} note(s)):\n\n{joined}"
+    )
+
+
+def build_critique_prompt(
+    quizzes: list[dict], notes: list[dict], language: str = "it"
+) -> tuple[str, str]:
+    """Builds a 2nd-pass NBME quality-audit & revision prompt over generated draft MCQs."""
+    lang_line = _LANGUAGE_INSTRUCTIONS.get(language or "it", _LANGUAGE_INSTRUCTIONS["it"])
+    sys_msg = (
+        "You are an expert NBME / USMLE item reviewer performing a strict quality audit on draft multiple-choice questions.\n"
+        "For EVERY question in the draft list, audit for these technical flaws:\n"
+        "1. Word repeats / clang cues / stem giveaways (correct answer or its root word appears in the stem or imaging/lab text).\n"
+        "2. 1st-order tautological recall instead of 2-step clinical reasoning.\n"
+        "3. Weak, non-homogeneous, implausible, or length-outlier distractors, or grammatical/convergence cues.\n"
+        "4. Medical inaccuracy or ambiguity relative to the source flashcard notes.\n"
+        "5. Forbidden option letters ('Option A', 'B)', etc.) inside explanations.\n\n"
+        "If a question passes all checks cleanly, keep it intact; otherwise rewrite it cleanly so every flaw is eliminated.\n"
+        f"Return the exact same number of questions ({len(quizzes)}) with valid `note_ids` from the pool.\n\n"
+        f"{lang_line}\n{_JSON_SCHEMA_INSTRUCTIONS}"
+    )
+    draft_payload = json.dumps(
+        {
+            "quizzes": [
+                {
+                    "question": q.get("question", ""),
+                    "options": list(q.get("options") or []),
+                    "correct_index": int(q.get("correct_index", 0)),
+                    "explanation": q.get("explanation", ""),
+                    "note_ids": list(q.get("note_ids") or []),
+                }
+                for q in quizzes
+            ]
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+    note_lines = [f"[Note ID: {int(n['nid'])}]\n{n['text']}" for n in notes]
+    user_msg = (
+        f"DRAFT QUIZZES TO AUDIT ({len(quizzes)}):\n{draft_payload}\n\n"
+        f"SOURCE FLASHCARD NOTES POOL ({len(notes)}):\n\n" + "\n\n---\n\n".join(note_lines)
     )
     return sys_msg, user_msg
 
@@ -592,6 +662,48 @@ def test_connection(base_url: str, api_key: str, model: str, preset: str = "") -
     return reply[:80] or "OK"
 
 
+def critique_and_revise_quizzes(
+    quizzes: list[dict],
+    notes: list[dict],
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    language: str = "it",
+    preset: str = "",
+    structured_output: bool = False,
+) -> list[dict]:
+    """Runs an optional 2nd-pass NBME quality critique and revision over draft quizzes."""
+    if not quizzes or not notes:
+        return quizzes
+    sys_msg, user_msg = build_critique_prompt(quizzes, notes, language=language)
+    raw = call_llm(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        system_prompt=sys_msg,
+        user_prompt=user_msg,
+        preset=preset,
+        structured_output=structured_output,
+    )
+    revised = parse_quizzes_response(raw, shuffle=False)
+
+    def _repair(rep_sys: str, rep_user: str) -> str:
+        return call_llm(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            system_prompt=rep_sys,
+            user_prompt=rep_user,
+            preset=preset,
+            structured_output=False,
+            timeout=60,
+        )
+
+    verified, _repaired = verify_and_repair_note_ids(revised, notes, repair_caller=_repair)
+    return verified
+
+
 def generate_quizzes_for_notes(
     notes: list[dict],
     min_q: int,
@@ -604,8 +716,9 @@ def generate_quizzes_for_notes(
     language: str = "it",
     preset: str = "",
     structured_output: bool = False,
+    critique_pass: bool = False,
 ) -> list[dict]:
-    """End-to-end generation + JSON parsing + programmatic Note ID verification/repair."""
+    """End-to-end generation + JSON parsing + programmatic Note ID verification + optional critique pass."""
     if not notes:
         return []
     sys_prompt = build_system_prompt(base_prompt, language=language)
@@ -620,7 +733,7 @@ def generate_quizzes_for_notes(
         preset=preset,
         structured_output=structured_output,
     )
-    quizzes = parse_quizzes_response(raw)
+    quizzes = parse_quizzes_response(raw, shuffle=False)
 
     def _repair(rep_sys: str, rep_user: str) -> str:
         return call_llm(
@@ -635,7 +748,245 @@ def generate_quizzes_for_notes(
         )
 
     verified, _repaired = verify_and_repair_note_ids(quizzes, notes, repair_caller=_repair)
-    return verified
+    if critique_pass and verified:
+        try:
+            revised = critique_and_revise_quizzes(
+                verified,
+                notes,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                language=language,
+                preset=preset,
+                structured_output=structured_output,
+            )
+            if revised:
+                verified = revised
+        except Exception:
+            pass
+
+    shuffled = [shuffle_quiz_options(q) for q in verified]
+    return shuffle_quizzes(shuffled) if len(shuffled) > 1 else shuffled
+
+
+def regenerate_single_quiz(
+    notes: list[dict],
+    rejected_quiz: dict,
+    *,
+    feedback: str = "",
+    base_url: str,
+    api_key: str,
+    model: str,
+    base_prompt: str,
+    language: str = "it",
+    preset: str = "",
+    structured_output: bool = False,
+    critique_pass: bool = False,
+) -> dict:
+    """Regenerates a single replacement question from its linked notes and optional user feedback."""
+    if not notes:
+        raise ValueError("No source notes available for regeneration.")
+    sys_prompt = build_system_prompt(base_prompt, language=language)
+    user_prompt = build_single_regen_prompt(notes, rejected_quiz, feedback=feedback)
+
+    raw = call_llm(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        system_prompt=sys_prompt,
+        user_prompt=user_prompt,
+        preset=preset,
+        structured_output=structured_output,
+    )
+    parsed = parse_quizzes_response(raw, shuffle=False)
+    single = [parsed[0]]
+
+    def _repair(rep_sys: str, rep_user: str) -> str:
+        return call_llm(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            system_prompt=rep_sys,
+            user_prompt=rep_user,
+            preset=preset,
+            structured_output=False,
+            timeout=60,
+        )
+
+    verified, _repaired = verify_and_repair_note_ids(single, notes, repair_caller=_repair)
+    if not verified[0].get("note_ids"):
+        verified[0]["note_ids"] = [int(n["nid"]) for n in notes]
+
+    if critique_pass:
+        try:
+            revised = critique_and_revise_quizzes(
+                verified,
+                notes,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                language=language,
+                preset=preset,
+                structured_output=structured_output,
+            )
+            if revised:
+                verified = [revised[0]]
+                if not verified[0].get("note_ids"):
+                    verified[0]["note_ids"] = [int(n["nid"]) for n in notes]
+        except Exception:
+            pass
+
+    return shuffle_quiz_options(verified[0])
+
+
+# --------------------------------------------------------------------------- Quiz Profiles & anti-overlap
+
+
+def normalize_quiz_profile(raw: dict, index: int = 1) -> dict:
+    """Normalizes a quiz profile dict storing per-query prompt, language, and enable flag."""
+    raw = raw if isinstance(raw, dict) else {}
+    lang = str(raw.get("language") or "it").strip().lower()
+    if lang not in _LANGUAGE_INSTRUCTIONS:
+        lang = "it"
+    scope = "query" if str(raw.get("scope") or "all").strip() == "query" else "all"
+    pid = str(raw.get("id") or "").strip() or f"qp_{index}"
+    name = str(raw.get("name") or "").strip() or f"Profile {index}"
+    return {
+        "id": pid,
+        "name": name,
+        "enabled": bool(raw.get("enabled", True)),
+        "language": lang,
+        "prompt": str(raw.get("prompt") or "").strip(),
+        "scope": scope,
+        "query": str(raw.get("query") or "").strip(),
+    }
+
+
+def get_quiz_profiles(c: dict) -> list[dict]:
+    """Returns normalized quiz profiles, auto-migrating legacy flat quiz settings when absent."""
+    raw_list = c.get("quiz_profiles") if isinstance(c, dict) else None
+    if isinstance(raw_list, list):
+        out: list[dict] = []
+        seen_ids: set[str] = set()
+        for idx, entry in enumerate(raw_list, start=1):
+            norm = normalize_quiz_profile(entry if isinstance(entry, dict) else {}, idx)
+            base_id = norm["id"]
+            if base_id in seen_ids:
+                suffix = 2
+                while f"{base_id}_{suffix}" in seen_ids:
+                    suffix += 1
+                norm["id"] = f"{base_id}_{suffix}"
+            seen_ids.add(norm["id"])
+            out.append(norm)
+        return out
+
+    # Auto-migrate legacy single-profile config
+    return [
+        normalize_quiz_profile(
+            {
+                "id": "qp_default",
+                "name": "Default",
+                "enabled": True,
+                "language": (c or {}).get("quiz_language") or "it",
+                "prompt": (c or {}).get("quiz_prompt") or "",
+                "scope": (c or {}).get("quiz_filter_scope") or "all",
+                "query": (c or {}).get("quiz_filter_query") or "",
+            },
+            1,
+        )
+    ]
+
+
+def evaluate_profile_notes(
+    profile: dict, find_notes_fn: Callable[[str], Iterable[int]]
+) -> set[int]:
+    """Evaluates a profile's card pool against Anki's find_notes callable."""
+    scope = "query" if profile.get("scope") == "query" else "all"
+    if scope == "all":
+        return {int(x) for x in find_notes_fn("")}
+    query = str(profile.get("query") or "").strip()
+    if not query:
+        raise ValueError("Custom search query cannot be empty.")
+    return {int(x) for x in find_notes_fn(query)}
+
+
+def check_profile_overlaps(
+    candidate: dict,
+    existing_profiles: list[dict],
+    find_notes_fn: Callable[[str], Iterable[int]],
+    *,
+    exclude_id: str | None = None,
+) -> tuple[int, list[dict]]:
+    """
+    Validates `candidate` query and checks for overlaps against other enabled profiles.
+    Returns `(match_count, conflicts)` where each conflict is
+    `{"name": str, "overlap": int, "all_conflict": bool}`.
+    Raises ValueError or backend search errors if candidate's query is invalid.
+    """
+    cand = normalize_quiz_profile(candidate)
+    cand_nids = evaluate_profile_notes(cand, find_notes_fn)
+    if not cand["enabled"]:
+        return len(cand_nids), []
+
+    conflicts: list[dict] = []
+    for idx, other_raw in enumerate(existing_profiles or [], start=1):
+        other = normalize_quiz_profile(other_raw, idx)
+        if not other["enabled"]:
+            continue
+        if exclude_id is not None and other["id"] == exclude_id:
+            continue
+        if cand["scope"] == "all" or other["scope"] == "all":
+            try:
+                other_nids = evaluate_profile_notes(other, find_notes_fn)
+                overlap_cnt = len(cand_nids & other_nids)
+            except Exception:
+                overlap_cnt = 0
+            conflicts.append(
+                {"name": other["name"], "overlap": overlap_cnt, "all_conflict": True}
+            )
+            continue
+        try:
+            other_nids = evaluate_profile_notes(other, find_notes_fn)
+        except Exception:
+            continue
+        overlap_nids = cand_nids & other_nids
+        if overlap_nids:
+            conflicts.append(
+                {"name": other["name"], "overlap": len(overlap_nids), "all_conflict": False}
+            )
+    return len(cand_nids), conflicts
+
+
+def partition_notes_by_profiles(
+    pool_nids: list[int],
+    profiles: list[dict],
+    find_notes_fn: Callable[[str], Iterable[int]],
+) -> list[tuple[dict, list[int]]]:
+    """
+    Partitions `pool_nids` across enabled `profiles` in top-to-bottom priority order.
+    Guarantees every note belongs to at most one profile even if post-save edits caused overlap.
+    """
+    unique_pool = list(dict.fromkeys(int(n) for n in (pool_nids or [])))
+    if not unique_pool:
+        return []
+    claimed: set[int] = set()
+    groups: list[tuple[dict, list[int]]] = []
+    for idx, raw_p in enumerate(profiles or [], start=1):
+        prof = normalize_quiz_profile(raw_p, idx)
+        if not prof["enabled"]:
+            continue
+        if prof["scope"] == "all":
+            matched = [nid for nid in unique_pool if nid not in claimed]
+        else:
+            try:
+                allowed = evaluate_profile_notes(prof, find_notes_fn)
+            except Exception:
+                continue
+            matched = [nid for nid in unique_pool if nid in allowed and nid not in claimed]
+        if matched:
+            claimed.update(matched)
+            groups.append((prof, matched))
+    return groups
 
 
 # --------------------------------------------------------------------------- persistent Quiz Bank
@@ -683,6 +1034,7 @@ class QuizBank:
             "correct_index": cidx,
             "explanation": str(raw.get("explanation") or "").strip(),
             "note_ids": _parse_int_list(raw.get("note_ids")),
+            "profile_id": str(raw.get("profile_id") or ""),
             "status": status,
             "times_answered": max(0, int(raw.get("times_answered") or 0)),
             "created_at": str(raw.get("created_at") or datetime.now().strftime("%Y-%m-%d %H:%M")),

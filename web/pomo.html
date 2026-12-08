@@ -120,7 +120,7 @@
             <span id="sp-q-more-badge">Adding new…</span>
           </div>
           <div class="sp-q-head-actions">
-            <span class="sp-q-icon-btn" role="button" id="sp-q-regen" data-cmd="quizregen" title="Generate new questions from selected pool">
+            <span class="sp-q-icon-btn" role="button" id="sp-q-regen" data-cmd="quizregen" title="Generate new full batch from selected pool">
               <svg viewBox="0 0 16 16"><path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4"/><path d="M3.4 2.6v2.6h2.6"/></svg>
             </span>
             <span class="sp-q-icon-btn sp-q-del-btn" role="button" id="sp-q-del" data-local="quizdelask" title="Delete this quiz permanently">
@@ -133,10 +133,32 @@
         </div>
 
         <div id="sp-q-del-confirm">
-          <span>Delete this quiz permanently?</span>
+          <span>Remove this quiz?</span>
           <div class="sp-q-del-actions">
             <span class="sp-q-pill-btn" role="button" data-local="quizdelcancel">Cancel</span>
+            <span class="sp-q-pill-btn sp-q-accent" role="button" id="sp-q-del-regen-btn" data-local="quizdelregenopen">Delete &amp; Regenerate…</span>
             <span class="sp-q-pill-btn sp-q-danger" role="button" data-local="quizdelconfirm">Delete</span>
+          </div>
+        </div>
+
+        <div id="sp-q-regen-modal" role="dialog" aria-modal="true" aria-labelledby="sp-q-regen-title">
+          <div class="sp-q-regen-card">
+            <div class="sp-q-regen-head">
+              <div id="sp-q-regen-title">Delete &amp; regenerate question</div>
+              <div class="sp-q-regen-sub">Only the flashcard(s) linked to this question will be sent to the AI.</div>
+            </div>
+            <div class="sp-q-regen-chips">
+              <span class="sp-q-regen-chip" role="button" data-local="quizregenchip" data-instruction="The correct answer or its keyword is revealed in the stem (word repeat / giveaway). Hide it and require clinical inference.">Answer in stem</span>
+              <span class="sp-q-regen-chip" role="button" data-local="quizregenchip" data-instruction="Too easy / 1st-order recall. Require 2-step clinical reasoning.">Too easy</span>
+              <span class="sp-q-regen-chip" role="button" data-local="quizregenchip" data-instruction="Distractors are weak or implausible. Write 5 realistic, homogeneous differentials.">Weak distractors</span>
+              <span class="sp-q-regen-chip" role="button" data-local="quizregenchip" data-instruction="Ambiguous or medically inaccurate relative to the source note. Make the single best answer clear and accurate.">Ambiguous / inaccurate</span>
+              <span class="sp-q-regen-chip" role="button" data-local="quizregenchip" data-instruction="Test a different clinical scenario, mechanism, or management angle from the source note(s).">Different angle</span>
+            </div>
+            <textarea id="sp-q-regen-comment" rows="3" placeholder="Optional instructions for the AI (e.g. don't mention the echo finding, ask about the downstream mechanism)…"></textarea>
+            <div class="sp-q-regen-actions">
+              <span class="sp-q-nav-btn" role="button" data-local="quizdelregencancel">Cancel</span>
+              <span class="sp-q-nav-btn sp-q-primary" role="button" data-local="quizdelregensubmit">Delete &amp; Regenerate</span>
+            </div>
           </div>
         </div>
 

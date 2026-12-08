@@ -361,6 +361,227 @@ class TestQuizModule(unittest.TestCase):
         self.assertEqual(res["eta_time"], "15:24")
         self.assertEqual(res["eta_minutes"], 25)
 
+    def test_default_prompt_anti_giveaway_and_no_letter_example(self):
+        self.assertIn("word repeats", quiz.DEFAULT_QUIZ_PROMPT.lower())
+        self.assertIn("2-step", quiz.DEFAULT_QUIZ_PROMPT.lower())
+        ex_marker = quiz.DEFAULT_QUIZ_PROMPT.split("Explanation:", 1)[1]
+        for bad in ("A)", "B)", "C)", "D)", "E)"):
+            self.assertNotIn(bad, ex_marker)
+
+    def test_single_regen_prompt_and_regenerate_single_quiz(self):
+        notes = [{"nid": 701, "text": "Mitral stenosis causes left atrial enlargement and AFib."}]
+        rejected = {
+            "id": "q_bad",
+            "question": "Echo shows left atrial dilation. What favors AFib?",
+            "options": ["Atrial dilation", "Aortic stenosis", "AV block", "Pericarditis", "VSD"],
+            "correct_index": 0,
+            "explanation": "Bad giveaway",
+            "note_ids": [701],
+        }
+        up = quiz.build_single_regen_prompt(notes, rejected, feedback="Answer is in the stem")
+        self.assertIn("Echo shows left atrial dilation", up)
+        self.assertIn("Answer is in the stem", up)
+        self.assertIn("[Note ID: 701]", up)
+        self.assertIn("Previous correct option: Atrial dilation", up)
+
+        orig_call_llm = quiz.call_llm
+        seen_calls = []
+
+        def fake_call_llm(**kwargs):
+            seen_calls.append(kwargs)
+            return json.dumps({
+                "quizzes": [
+                    {
+                        "question": "A 42-year-old woman with diastolic rumble at the apex develops palpitations. Where is a thrombus most likely to form?",
+                        "options": [
+                            "Left atrial appendage",
+                            "Right ventricle",
+                            "Coronary sinus",
+                            "Pulmonary vein",
+                            "Descending aorta",
+                        ],
+                        "correct_index": 0,
+                        "explanation": "Left atrial appendage is the main site of stasis.",
+                        "note_ids": [999],
+                    }
+                ]
+            })
+
+        # Second call from repair_caller if 999 -> fallback/repair
+        def fake_call_llm_with_repair(**kwargs):
+            seen_calls.append(kwargs)
+            if "Valid Note IDs" in kwargs["user_prompt"]:
+                return json.dumps({"assignments": [{"index": 0, "note_ids": [701]}]})
+            return fake_call_llm(**kwargs)
+
+        quiz.call_llm = fake_call_llm_with_repair
+        try:
+            res = quiz.regenerate_single_quiz(
+                notes,
+                rejected,
+                feedback="Hide dilation in stem",
+                base_url="https://example.com/v1",
+                api_key="k",
+                model="m",
+                base_prompt="",
+                language="en",
+            )
+            self.assertEqual(res["options"][res["correct_index"]], "Left atrial appendage")
+            self.assertEqual(res["note_ids"], [701])
+            self.assertIn("Hide dilation in stem", seen_calls[0]["user_prompt"])
+            self.assertIn("Strictly follow NBME", seen_calls[0]["system_prompt"])
+        finally:
+            quiz.call_llm = orig_call_llm
+
+    def test_critique_pass_and_fallback(self):
+        notes = [{"nid": 11, "text": "Furosemide inhibits NKCC2."}]
+        orig_call_llm = quiz.call_llm
+        calls = []
+
+        def fake_call_pass(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return json.dumps({
+                    "quizzes": [{
+                        "question": "First draft?",
+                        "options": ["Furosemide", "Lisinopril", "Metoprolol", "Digoxin", "Amlodipine"],
+                        "correct_index": 0,
+                        "explanation": "Furosemide acts on NKCC2.",
+                        "note_ids": [11],
+                    }]
+                })
+            return json.dumps({
+                "quizzes": [{
+                    "question": "Revised vignette testing loop diuretic target?",
+                    "options": ["NKCC2", "NCC", "ENaC", "SGLT2", "Na/K ATPase"],
+                    "correct_index": 0,
+                    "explanation": "Loop diuretics inhibit NKCC2.",
+                    "note_ids": [11],
+                }]
+            })
+
+        quiz.call_llm = fake_call_pass
+        try:
+            res = quiz.generate_quizzes_for_notes(
+                notes, 1, 1,
+                base_url="https://example.com/v1", api_key="k", model="m",
+                base_prompt="", language="en", critique_pass=True,
+            )
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(res[0]["question"], "Revised vignette testing loop diuretic target?")
+            self.assertEqual(res[0]["options"][res[0]["correct_index"]], "NKCC2")
+        finally:
+            quiz.call_llm = orig_call_llm
+
+        # Critique failure falls back cleanly to pass-1 verified quizzes
+        calls.clear()
+
+        def fake_critique_fail(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                return json.dumps({
+                    "quizzes": [{
+                        "question": "Pass 1 kept safely?",
+                        "options": ["Opt1", "Opt2", "Opt3", "Opt4", "Opt5"],
+                        "correct_index": 0,
+                        "explanation": "Opt1",
+                        "note_ids": [11],
+                    }]
+                })
+            raise RuntimeError("Critique timeout")
+
+        quiz.call_llm = fake_critique_fail
+        try:
+            res2 = quiz.generate_quizzes_for_notes(
+                notes, 1, 1,
+                base_url="https://example.com/v1", api_key="k", model="m",
+                base_prompt="", language="en", critique_pass=True,
+            )
+            self.assertEqual(res2[0]["question"], "Pass 1 kept safely?")
+        finally:
+            quiz.call_llm = orig_call_llm
+
+    def test_quiz_profiles_migration_overlaps_and_partitioning(self):
+        # Legacy migration when quiz_profiles is absent/None
+        legacy = {
+            "quiz_language": "en",
+            "quiz_prompt": "Custom USMLE prompt",
+            "quiz_filter_scope": "query",
+            "quiz_filter_query": "deck:USMLE",
+        }
+        migrated = quiz.get_quiz_profiles(legacy)
+        self.assertEqual(len(migrated), 1)
+        self.assertEqual(migrated[0]["id"], "qp_default")
+        self.assertEqual(migrated[0]["language"], "en")
+        self.assertEqual(migrated[0]["prompt"], "Custom USMLE prompt")
+        self.assertEqual(migrated[0]["scope"], "query")
+        self.assertEqual(migrated[0]["query"], "deck:USMLE")
+
+        # Explicit empty list preserved (e.g. user deleted all rows)
+        self.assertEqual(quiz.get_quiz_profiles({"quiz_profiles": []}), [])
+
+        # Overlap & 'all' exclusivity checks
+        note_map = {
+            "deck:USMLE": [1, 2, 3],
+            "deck:Bio": [4, 5],
+            "tag:overlap": [3, 4],
+            "": [1, 2, 3, 4, 5, 6],
+        }
+        find_fn = lambda q: note_map[q]
+
+        p_usmle = {"id": "qp_1", "name": "USMLE", "enabled": True, "scope": "query", "query": "deck:USMLE", "language": "it", "prompt": "U"}
+        p_bio = {"id": "qp_2", "name": "Bio", "enabled": True, "scope": "query", "query": "deck:Bio", "language": "it", "prompt": "B"}
+        p_ov = {"id": "qp_3", "name": "Overlap", "enabled": True, "scope": "query", "query": "tag:overlap", "language": "it", "prompt": "O"}
+        p_all = {"id": "qp_4", "name": "All", "enabled": True, "scope": "all", "query": "", "language": "it", "prompt": "A"}
+
+        cnt, conflicts = quiz.check_profile_overlaps(p_bio, [p_usmle], find_fn)
+        self.assertEqual((cnt, conflicts), (2, []))
+
+        cnt2, conflicts2 = quiz.check_profile_overlaps(p_ov, [p_usmle, p_bio], find_fn)
+        self.assertEqual(cnt2, 2)
+        self.assertEqual(len(conflicts2), 2)
+        self.assertEqual(conflicts2[0]["overlap"], 1)
+
+        # Disabled profile does not fail on overlap
+        p_ov_off = dict(p_ov, enabled=False)
+        cnt_off, conflicts_off = quiz.check_profile_overlaps(p_ov_off, [p_usmle, p_bio], find_fn)
+        self.assertEqual((cnt_off, conflicts_off), (2, []))
+
+        # 'all' conflicts when another enabled profile exists, even with 0 note overlap
+        _, all_conflicts = quiz.check_profile_overlaps(p_all, [p_usmle], find_fn)
+        self.assertTrue(all_conflicts and all_conflicts[0]["all_conflict"])
+
+        # Editing existing profile excludes itself
+        cnt_self, c_self = quiz.check_profile_overlaps(p_usmle, [p_usmle, p_bio], find_fn, exclude_id="qp_1")
+        self.assertEqual((cnt_self, c_self), (3, []))
+
+        # Invalid/empty query raises ValueError
+        with self.assertRaises(ValueError):
+            quiz.check_profile_overlaps({"id": "x", "name": "X", "scope": "query", "query": ""}, [], find_fn)
+
+        # Runtime partitioning (first row wins if post-save overlap occurs)
+        groups = quiz.partition_notes_by_profiles([3, 4, 2, 99, 5], [p_usmle, p_ov, p_bio], find_fn)
+        self.assertEqual([(g[0]["id"], g[1]) for g in groups], [
+            ("qp_1", [3, 2]),
+            ("qp_3", [4]),
+            ("qp_2", [5]),
+        ])
+
+        # QuizBank preserves profile_id
+        with tempfile.TemporaryDirectory() as tmp:
+            b = quiz.QuizBank(str(Path(tmp) / "bank.json"))
+            saved = b.add_items([{
+                "question": "Test?",
+                "options": ["A", "B", "C", "D", "E"],
+                "correct_index": 0,
+                "explanation": "E",
+                "note_ids": [1],
+                "profile_id": "qp_2",
+            }])
+            self.assertEqual(saved[0]["profile_id"], "qp_2")
+            b2 = quiz.QuizBank(str(Path(tmp) / "bank.json"))
+            self.assertEqual(b2.get(saved[0]["id"])["profile_id"], "qp_2")
+
 
 if __name__ == "__main__":
     unittest.main()

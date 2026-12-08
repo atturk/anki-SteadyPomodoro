@@ -20,6 +20,7 @@
   var swallowClick = false;
   var selectedSessions = {};
   var pendingDeleteQuizId = "";
+  var regenModalQuizId = "";
   var activeChartPage = 0;
   var sessionsHoverText = "";
   var timingHoverText = "";
@@ -366,25 +367,54 @@
     var readyCount = 0;
     var genCount = 0;
     if (nTotal > 0) {
-      var minTotal = Math.max(1, Math.ceil(nTotal / 2));
       var bank = Array.isArray(meta.unanswered_bank) ? meta.unanswered_bank : [];
-      var covered = {};
-      for (var bi = 0; bi < bank.length && readyCount < nTotal; bi++) {
-        var nids = bank[bi];
-        var matches = false;
-        for (var ni = 0; ni < nids.length; ni++) {
-          if (seen[Number(nids[ni])]) { matches = true; break; }
+      var nidProfiles = meta.nid_profiles || null;
+      var buckets = [];
+      if (nidProfiles && Object.keys(nidProfiles).length > 0) {
+        var bucketMap = {};
+        for (var pbi = 0; pbi < pool.length; pbi++) {
+          var nidVal = pool[pbi];
+          var pid = nidProfiles[String(nidVal)] || "_default";
+          if (!bucketMap[pid]) {
+            bucketMap[pid] = [];
+            buckets.push(bucketMap[pid]);
+          }
+          bucketMap[pid].push(nidVal);
         }
-        if (matches) {
-          readyCount++;
-          for (var nj = 0; nj < nids.length; nj++) covered[Number(nids[nj])] = true;
+      } else {
+        buckets.push(pool);
+      }
+
+      var usedQuizIdx = {};
+      for (var bIdx = 0; bIdx < buckets.length; bIdx++) {
+        var bPool = buckets[bIdx];
+        var bTotal = bPool.length;
+        if (!bTotal) continue;
+        var bSet = {};
+        for (var j = 0; j < bPool.length; j++) bSet[bPool[j]] = true;
+        var minTotal = Math.max(1, Math.ceil(bTotal / 2));
+        var bReady = 0;
+        var covered = {};
+        for (var bi = 0; bi < bank.length && bReady < bTotal; bi++) {
+          if (usedQuizIdx[bi]) continue;
+          var nids = bank[bi];
+          var matches = false;
+          for (var ni = 0; ni < nids.length; ni++) {
+            if (bSet[Number(nids[ni])]) { matches = true; break; }
+          }
+          if (matches) {
+            usedQuizIdx[bi] = true;
+            bReady++;
+            for (var nj = 0; nj < nids.length; nj++) covered[Number(nids[nj])] = true;
+          }
         }
+        var uncovered = 0;
+        for (var pi = 0; pi < bPool.length; pi++) {
+          if (!covered[bPool[pi]]) uncovered++;
+        }
+        readyCount += bReady;
+        if (bReady < minTotal && uncovered > 0) genCount += uncovered;
       }
-      var uncovered = 0;
-      for (var pi = 0; pi < pool.length; pi++) {
-        if (!covered[pool[pi]]) uncovered++;
-      }
-      if (readyCount < minTotal && uncovered > 0) genCount = uncovered;
     }
 
     readyEl.textContent = String(readyCount);
@@ -899,11 +929,41 @@
     return out;
   }
 
+  function closeRegenModal(notifyPy) {
+    var modal = $("sp-q-regen-modal");
+    var wasOpen = !!regenModalQuizId || (modal && modal.classList.contains("sp-open"));
+    regenModalQuizId = "";
+    if (modal) modal.classList.remove("sp-open");
+    var commentEl = $("sp-q-regen-comment");
+    if (commentEl) commentEl.value = "";
+    var chips = document.querySelectorAll(".sp-q-regen-chip.sp-on");
+    for (var i = 0; i < chips.length; i++) chips[i].classList.remove("sp-on");
+    if (wasOpen && notifyPy !== false) send("quizregenmodal:0");
+  }
+
+  function submitRegenModal() {
+    if (!regenModalQuizId) return;
+    var qid = regenModalQuizId;
+    var parts = [];
+    var chips = document.querySelectorAll(".sp-q-regen-chip.sp-on");
+    for (var i = 0; i < chips.length; i++) {
+      var inst = (chips[i].dataset.instruction || chips[i].textContent || "").trim();
+      if (inst) parts.push("- " + inst);
+    }
+    var commentEl = $("sp-q-regen-comment");
+    var customTxt = commentEl ? commentEl.value.trim() : "";
+    if (customTxt) parts.push(customTxt);
+    var feedback = parts.join("\n");
+    closeRegenModal(false);
+    send("quizdelregen:" + qid + ":" + encodeURIComponent(feedback));
+  }
+
   function renderQuiz(q) {
     var panel = $("sp-quiz-panel");
     if (!panel) return;
     if (!q || !q.open) {
       pendingDeleteQuizId = "";
+      closeRegenModal(true);
       return;
     }
 
@@ -915,6 +975,7 @@
     var moreBadge = $("sp-q-more-badge");
     var delBtn = $("sp-q-del");
     var delConfirm = $("sp-q-del-confirm");
+    var delRegenBtn = $("sp-q-del-regen-btn");
 
     if (moreBadge) moreBadge.style.display = q.loading_more ? "inline-block" : "none";
     skel.style.display = "none";
@@ -926,9 +987,18 @@
     if (!cur || pendingDeleteQuizId !== cur.id) {
       pendingDeleteQuizId = "";
     }
-    if (delBtn) delBtn.style.display = (cur && !q.loading && !q.completed) ? "inline-flex" : "none";
-    if (delConfirm) delConfirm.style.display = (pendingDeleteQuizId && cur && pendingDeleteQuizId === cur.id) ? "flex" : "none";
+    if (regenModalQuizId && (!cur || cur.id !== regenModalQuizId || q.loading || q.regenerating || q.completed)) {
+      closeRegenModal(true);
+    }
+    if (delBtn) delBtn.style.display = (cur && !q.loading && !q.regenerating && !q.completed) ? "inline-flex" : "none";
+    if (delRegenBtn) delRegenBtn.style.display = (cur && cur.can_regen) ? "inline-block" : "none";
+    if (delConfirm) delConfirm.style.display = (pendingDeleteQuizId && cur && pendingDeleteQuizId === cur.id && !q.regenerating) ? "flex" : "none";
 
+    if (q.regenerating) {
+      counter.textContent = "Regenerating question\u2026";
+      skel.style.display = "block";
+      return;
+    }
     if (q.loading) {
       counter.textContent = "Generating Qbank quiz\u2026";
       skel.style.display = "block";
@@ -1124,6 +1194,28 @@
         return;
       }
     }
+    if (e.target && (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT")) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeRegenModal(true);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        submitRegenModal();
+        return;
+      }
+      e.stopPropagation();
+      return;
+    }
+    if (regenModalQuizId && e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeRegenModal(true);
+      return;
+    }
     if (state.quiz && state.quiz.open && (e.key === " " || e.code === "Space") &&
         !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
@@ -1149,12 +1241,20 @@
 
     // Keep keyboard focus on the card so space and 1–4 keep working.
     root.addEventListener("mousedown", function (e) {
+      if (e.target.closest("#sp-q-regen-comment")) return;
       if (e.target.closest("[data-cmd]") || e.target.closest("[data-local]") || e.target.closest("#sp-pill")) {
         e.preventDefault();
       }
     });
     root.addEventListener("click", function (e) {
       if (swallowClick) { swallowClick = false; e.preventDefault(); e.stopPropagation(); return; }
+      var modalBackdrop = $("sp-q-regen-modal");
+      if (regenModalQuizId && modalBackdrop && e.target === modalBackdrop) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeRegenModal(true);
+        return;
+      }
       var localEl = e.target.closest("[data-local]");
       if (localEl) {
         var act = localEl.dataset.local;
@@ -1191,6 +1291,26 @@
             pendingDeleteQuizId = "";
             send("quizdelete:" + qid);
           }
+        } else if (act === "quizdelregenopen") {
+          if (state && state.quiz && state.quiz.current) {
+            pendingDeleteQuizId = "";
+            regenModalQuizId = state.quiz.current.id;
+            var modal = $("sp-q-regen-modal");
+            var commentEl = $("sp-q-regen-comment");
+            if (commentEl) commentEl.value = "";
+            var chips = document.querySelectorAll(".sp-q-regen-chip.sp-on");
+            for (var ci = 0; ci < chips.length; ci++) chips[ci].classList.remove("sp-on");
+            if (modal) modal.classList.add("sp-open");
+            renderQuiz(state.quiz);
+            send("quizregenmodal:1");
+            setTimeout(function () { if (commentEl) commentEl.focus(); }, 0);
+          }
+        } else if (act === "quizregenchip") {
+          localEl.classList.toggle("sp-on");
+        } else if (act === "quizdelregencancel") {
+          closeRegenModal(true);
+        } else if (act === "quizdelregensubmit") {
+          submitRegenModal();
         }
         return;
       }

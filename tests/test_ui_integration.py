@@ -727,7 +727,150 @@ def main() -> int:
 
         dlg.close()
 
-        # Check QuizBankDialog & QuizEditDialog layout
+        # Check QuizProfileDialog, QuizBankDialog & QuizEditDialog layout
+        prof_dlg = mod.QuizProfileDialog(
+            None,
+            [],
+            index=1,
+            parent=dlg,
+        )
+        prof_dlg.show()
+        app.processEvents()
+        all_issues.extend(check_widget_layout("quiz_profile_dialog", prof_dlg))
+        prof_dlg.close()
+
+        # Verify v0.3.0 web assets, multi-profile start_quiz, badge meta, single-question delete_and_regenerate, and stateShortcuts lock
+        pomo_html = (ADDON_DIR / "web" / "pomo.html").read_text(encoding="utf-8")
+        pomo_css = (ADDON_DIR / "web" / "pomo.css").read_text(encoding="utf-8")
+        pomo_js = (ADDON_DIR / "web" / "pomo.js").read_text(encoding="utf-8")
+        for needle in ("sp-q-regen-modal", "sp-q-regen-chip", "sp-q-regen-comment", "quizdelregenopen", "quizdelregensubmit"):
+            assert needle in pomo_html, f"Missing {needle} in pomo.html"
+        for needle in ("#sp-q-regen-modal", ".sp-q-regen-card", ".sp-q-regen-chip.sp-on"):
+            assert needle in pomo_css, f"Missing {needle} in pomo.css"
+        for needle in ("quizdelregen:", "quizregenmodal:", "meta.nid_profiles", 'e.target.tagName === "TEXTAREA"'):
+            assert needle in pomo_js, f"Missing {needle} in pomo.js"
+
+        # State shortcut locking while regen modal is open
+        class DummyShortcut:
+            def __init__(self):
+                self._enabled = True
+
+            def isEnabled(self):
+                return self._enabled
+
+            def setEnabled(self, v):
+                self._enabled = bool(v)
+
+        dummy_sc = DummyShortcut()
+        mw.stateShortcuts = [dummy_sc]
+        mw.state = "review"
+        pomo.mode = mod.SHORT
+        pomo.break_screen_hidden = False
+        mod.on_js_message(None, "steadypomo:quizregenmodal:1", None)
+        assert pomo.quiz_regen_modal_open is True
+        assert dummy_sc.isEnabled() is False, "mw.stateShortcuts must disable while typing in regen modal"
+        mod.on_js_message(None, "steadypomo:quizregenmodal:0", None)
+        assert pomo.quiz_regen_modal_open is False
+        assert dummy_sc.isEnabled() is True, "mw.stateShortcuts must re-enable after regen modal closes"
+        mw.stateShortcuts = []
+
+        # Multi-profile start_quiz, badge meta & single-question delete_and_regenerate_quiz
+        orig_find_notes = mw.col.find_notes
+        orig_gen2 = mod.quiz.generate_quizzes_for_notes
+        orig_regen_single = mod.quiz.regenerate_single_quiz
+
+        try:
+            mw.col.find_notes = lambda q: (
+                [101, 102] if q == "deck:USMLE"
+                else ([300, 301] if q == "deck:Bio" else [101, 102, 300, 301])
+            )
+            cfg["quiz_profiles"] = [
+                {"id": "qp_u", "name": "USMLE", "enabled": True, "language": "en", "prompt": "USMLE PROMPT", "scope": "query", "query": "deck:USMLE"},
+                {"id": "qp_b", "name": "Bio", "enabled": True, "language": "it", "prompt": "BIO PROMPT", "scope": "query", "query": "deck:Bio"},
+            ]
+            cfg["quiz_critique_enabled"] = True
+
+            badge_meta = pomo._quiz_badge_meta(cfg)
+            assert badge_meta["nid_profiles"]["101"] == "qp_u"
+            assert badge_meta["nid_profiles"]["300"] == "qp_b"
+
+            prof_calls = []
+            prof_lock = mod.threading.Lock()
+
+            def fake_multi_gen(notes, min_q, max_q, **kw):
+                with prof_lock:
+                    prof_calls.append((sorted(n["nid"] for n in notes), kw.get("base_prompt"), kw.get("language"), kw.get("critique_pass")))
+                return [{
+                    "question": f"Q for {kw.get('base_prompt')}",
+                    "options": ["A", "B", "C", "D", "E"],
+                    "correct_index": 0,
+                    "explanation": "Exp",
+                    "note_ids": [notes[0]["nid"]],
+                }]
+
+            mod.quiz.generate_quizzes_for_notes = fake_multi_gen
+
+            pomo.start_quiz(session_nums=[1, 4], force_new=True)
+            for _ in range(100):
+                app.processEvents()
+                if not pomo.quiz_loading:
+                    break
+                QtCore.QThread.msleep(10)
+            assert not pomo.quiz_loading, "Multi-profile start_quiz stayed loading"
+            assert len(prof_calls) == 2
+            assert ([101, 102], "USMLE PROMPT", "en", True) in prof_calls
+            assert ([300, 301], "BIO PROMPT", "it", True) in prof_calls
+            assert len(pomo.quiz_items) == 2
+
+            # Answer first question (keep sibling score intact), delete & regenerate second question in-place
+            first_id = pomo.quiz_items[0]["id"]
+            second_old = pomo.quiz_items[1]
+            pomo.answer_quiz(first_id, pomo.quiz_items[0]["correct_index"])
+            pomo.quiz_index = 1
+
+            regen_calls = []
+
+            def fake_single_regen(notes, rejected, **kw):
+                regen_calls.append((notes, rejected["id"], kw.get("feedback"), kw.get("base_prompt"), kw.get("language"), kw.get("critique_pass")))
+                return {
+                    "question": "Brand new single replacement Q",
+                    "options": ["R1", "R2", "R3", "R4", "R5"],
+                    "correct_index": 3,
+                    "explanation": "Better explanation",
+                    "note_ids": [n["nid"] for n in notes],
+                }
+
+            mod.quiz.regenerate_single_quiz = fake_single_regen
+            mod.on_js_message(
+                None,
+                f"steadypomo:quizdelregen:{second_old['id']}:Hide%20answer%3A%20please",
+                None,
+            )
+            for _ in range(100):
+                app.processEvents()
+                if not pomo.quiz_regenerating_id and pomo.quiz_items[1]["id"] != second_old["id"]:
+                    break
+                QtCore.QThread.msleep(10)
+            assert len(regen_calls) == 1
+            assert regen_calls[0][1] == second_old["id"]
+            assert regen_calls[0][2] == "Hide answer: please"
+            assert regen_calls[0][5] is True
+            assert pomo.quiz_bank.get(second_old["id"]) is None, "Old quiz must be deleted from bank"
+            assert pomo.quiz_index == 1
+            assert pomo.quiz_items[0]["id"] == first_id
+            assert pomo.quiz_answers[first_id] == pomo.quiz_items[0]["correct_index"]
+            assert pomo.quiz_items[1]["question"] == "Brand new single replacement Q"
+            assert pomo.quiz_items[1]["profile_id"] == second_old["profile_id"]
+            pomo.close_quiz()
+        finally:
+            mw.col.find_notes = orig_find_notes
+            mod.quiz.generate_quizzes_for_notes = orig_gen2
+            mod.quiz.regenerate_single_quiz = orig_regen_single
+            cfg["quiz_profiles"] = None
+            cfg["quiz_critique_enabled"] = False
+            cfg["quiz_filter_scope"] = "all"
+            cfg["quiz_filter_query"] = ""
+
         pomo.quiz_bank.add_items([
             {
                 "question": "Bank dialog sample clinical vignette?",
