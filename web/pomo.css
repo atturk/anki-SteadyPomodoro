@@ -8,7 +8,7 @@
   --sp-overtime: #c4705a;       /* clay rose */
   --sp-paused: #b88418;         /* warm amber */
   --sp-quiz-green: #4d8257;     /* forest sage */
-  --sp-veil: rgba(248, 249, 250, 0.93);
+  --sp-veil: rgba(248, 249, 250, 0.96);
   --sp-hover-bg: rgba(255, 255, 255, 0.72);
   --sp-hover-edge: rgba(46, 51, 56, 0.08);
   --sp-idle: 0.35;
@@ -29,7 +29,7 @@
   --sp-rest: #98b59f;
   --sp-paused: #e5b84b;
   --sp-quiz-green: #7ec48a;
-  --sp-veil: rgba(34, 36, 39, 0.94);
+  --sp-veil: rgba(34, 36, 39, 0.96);
   --sp-hover-bg: rgba(44, 46, 50, 0.78);
   --sp-hover-edge: rgba(228, 230, 233, 0.08);
 }
@@ -241,10 +241,12 @@ html.sp-lock-scroll, html.sp-lock-scroll body {
   z-index: 2147483002;
   display: flex; align-items: center; justify-content: center;
   background: var(--sp-veil);
-  -webkit-backdrop-filter: blur(14px);
-  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
   opacity: 0; visibility: hidden;
-  transition: opacity 0.7s ease, visibility 0s linear 0.7s;
+  will-change: opacity;
+  contain: layout style;
+  transition: opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0.36s;
 }
 #sp-prayer { z-index: 2147483003; }
 #sp-root.sp-cover #sp-break,
@@ -661,6 +663,14 @@ html.sp-lock-scroll, html.sp-lock-scroll body {
 #sp-root.sp-quiz-open #sp-stats { margin-top: 12px; max-width: 340px; }
 #sp-root.sp-quiz-open .sp-b-game { display: none !important; }
 #sp-root.sp-quiz-open .sp-b-quiz { display: flex; flex-direction: column; }
+
+@keyframes sp-quiz-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+#sp-root.sp-quiz-open #sp-quiz-panel {
+  animation: sp-quiz-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
 
 #sp-quiz-panel {
   position: relative;

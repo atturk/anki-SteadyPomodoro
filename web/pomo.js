@@ -21,6 +21,8 @@
   var selectedSessions = {};
   var pendingDeleteQuizId = "";
   var regenModalQuizId = "";
+  var lastChartsSig = "";
+  var lastRenderedQuizKey = "";
   var activeChartPage = 0;
   var sessionsHoverText = "";
   var timingHoverText = "";
@@ -171,12 +173,18 @@
     if (s.mode === "focus") {
       selectedSessions = {};
       pendingDeleteQuizId = "";
+      lastChartsSig = "";
+      lastRenderedQuizKey = "";
       activeChartPage = 0;
     }
-    if (s.quiz_enabled) cls.push("sp-quiz-on");
-    if (s.quiz && s.quiz.open) cls.push("sp-quiz-open");
     var pr = s.prayer || {};
     var snd = s.sound || {};
+    var covered = !!(s.break_screen && s.mode !== "focus" && !(pr && pr.active));
+    var quizOpen = !!(s.quiz && s.quiz.open);
+    if (s.quiz_enabled) cls.push("sp-quiz-on");
+    if (quizOpen) cls.push("sp-quiz-open");
+    if (s.stats) cls.push("sp-has-stats");
+    if (s.game_on && !quizOpen) cls.push("sp-has-game");
     var coveredNow = !!(pr.active || (s.break_screen && s.mode !== "focus"));
     if (document.documentElement) {
       document.documentElement.classList.toggle("sp-lock-scroll", coveredNow);
@@ -199,7 +207,8 @@
     } else {
       root.style.removeProperty("--sp-pulse-color");
     }
-    root.className = cls.join(" ");
+    var nextCls = cls.join(" ");
+    if (root.className !== nextCls) root.className = nextCls;
 
     root.style.setProperty("--sp-idle", String(s.opacity));
     root.style.setProperty("--sp-scale", String(s.scale || 1));
@@ -234,9 +243,6 @@
     $("sp-msg-nav").style.display = m.kind ? "" : "none";
     $("sp-msg-prev").classList.toggle("sp-off", !m.can_prev);
     showStats(s.stats, s.today_log, s.today_breaks);
-    var covered = s.break_screen && s.mode !== "focus" && !(pr && pr.active);
-    var quizOpen = !!(s.quiz && s.quiz.open);
-    root.classList.toggle("sp-has-game", !!s.game_on && !quizOpen);
     if (window.SteadyGames) window.SteadyGames.show(covered && s.game_on && !s.tolerance && !quizOpen);
     $("sp-break-toggle").title = s.running ? "Pause break" : "Start break";
     var dotEl = $("sp-dot");
@@ -262,7 +268,6 @@
     var box = $("sp-stats");
     if (!box) return;
     box.style.display = st ? "" : "none";
-    $("sp-root").classList.toggle("sp-has-stats", !!st);
     if (!st) return;
     var has = st.cards > 0;
     box.classList.toggle("sp-st-none", !has);
@@ -455,14 +460,37 @@
     var hoverEl = $("sp-chart-hover");
     if (!pagerBox || !chartHost) return;
 
-    chartHost.innerHTML = "";
-    chartHost.classList.remove("sp-hovering", "sp-has-selection");
     var items = Array.isArray(todayLog) ? todayLog : [];
+    var brkList = Array.isArray(todayBreaks) ? todayBreaks : [];
     if (!items.length) {
+      lastChartsSig = "";
+      chartHost.innerHTML = "";
+      chartHost.classList.remove("sp-hovering", "sp-has-selection");
       pagerBox.style.display = "none";
       return;
     }
     pagerBox.style.display = "block";
+
+    var sigParts = [
+      String(state ? state.break_on_time_tolerance : ""),
+      state && state.night ? "1" : "0"
+    ];
+    for (var si = 0; si < items.length; si++) {
+      var it = items[si];
+      sigParts.push([it.num, it.cards, it.retention, it.per_card, it.ended_at, it.break_kind].join(":"));
+    }
+    for (var bsi = 0; bsi < brkList.length; bsi++) {
+      var br = brkList[bsi];
+      sigParts.push([br.session_num, br.delta_sec, br.quiz_sec].join(":"));
+    }
+    var chartsSig = sigParts.join("|");
+    if (chartsSig === lastChartsSig && chartHost.childNodes.length > 0) {
+      return;
+    }
+    lastChartsSig = chartsSig;
+
+    chartHost.innerHTML = "";
+    chartHost.classList.remove("sp-hovering", "sp-has-selection");
 
     function fmtEntry(e) {
       var s = "#" + e.num + " \u00b7 " + (e.cards || 0) + "c";
@@ -963,6 +991,7 @@
     if (!panel) return;
     if (!q || !q.open) {
       pendingDeleteQuizId = "";
+      lastRenderedQuizKey = "";
       closeRegenModal(true);
       return;
     }
@@ -995,16 +1024,19 @@
     if (delConfirm) delConfirm.style.display = (pendingDeleteQuizId && cur && pendingDeleteQuizId === cur.id && !q.regenerating) ? "flex" : "none";
 
     if (q.regenerating) {
+      lastRenderedQuizKey = "";
       counter.textContent = "Regenerating question\u2026";
       skel.style.display = "block";
       return;
     }
     if (q.loading) {
+      lastRenderedQuizKey = "";
       counter.textContent = "Generating Qbank quiz\u2026";
       skel.style.display = "block";
       return;
     }
     if (q.completed) {
+      lastRenderedQuizKey = "";
       counter.textContent = "Complete \u00b7 " + q.correct_count + "/" + q.total;
       var pct = q.total > 0 ? Math.round((100 * q.correct_count) / q.total) : 0;
       $("sp-q-done-score").textContent =
@@ -1014,12 +1046,33 @@
       return;
     }
     if (q.error && !cur) {
+      lastRenderedQuizKey = "";
       counter.textContent = "Quiz";
       errBox.textContent = q.error;
       errBox.style.display = "block";
       return;
     }
-    if (!cur) return;
+    if (!cur) {
+      lastRenderedQuizKey = "";
+      return;
+    }
+
+    var opts = Array.isArray(cur.options) ? cur.options : [];
+    var curKey = [
+      cur.id,
+      cur.chosen != null ? cur.chosen : "",
+      q.index,
+      q.total,
+      q.answered_count,
+      q.correct_count,
+      cur.question || "",
+      opts.join("\x1f")
+    ].join("\x1e");
+    if (curKey === lastRenderedQuizKey) {
+      body.style.display = "block";
+      return;
+    }
+    lastRenderedQuizKey = curKey;
 
     counter.textContent = "Question " + (q.index + 1) + " of " + q.total +
       (q.answered_count ? " \u00b7 Score " + q.correct_count + "/" + q.answered_count : "");
@@ -1027,7 +1080,6 @@
 
     var optHost = $("sp-q-options");
     optHost.innerHTML = "";
-    var opts = Array.isArray(cur.options) ? cur.options : [];
     var answered = cur.chosen != null;
     for (var idx = 0; idx < opts.length; idx++) {
       var btn = document.createElement("button");
@@ -1236,6 +1288,9 @@
   function bind() {
     var root = $("sp-root");
     if (!root || root.dataset.bound) return;
+    if (document.documentElement && root.parentNode !== document.documentElement) {
+      document.documentElement.appendChild(root);
+    }
     root.dataset.bound = "1";
     var pill = $("sp-pill");
 

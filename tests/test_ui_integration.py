@@ -739,16 +739,57 @@ def main() -> int:
         all_issues.extend(check_widget_layout("quiz_profile_dialog", prof_dlg))
         prof_dlg.close()
 
-        # Verify v0.3.0 web assets, multi-profile start_quiz, badge meta, single-question delete_and_regenerate, and stateShortcuts lock
+        # Verify v0.3.1 web assets, InfoDialog, multi-profile nid: scoping & caches, and stateShortcuts lock
         pomo_html = (ADDON_DIR / "web" / "pomo.html").read_text(encoding="utf-8")
         pomo_css = (ADDON_DIR / "web" / "pomo.css").read_text(encoding="utf-8")
         pomo_js = (ADDON_DIR / "web" / "pomo.js").read_text(encoding="utf-8")
         for needle in ("sp-q-regen-modal", "sp-q-regen-chip", "sp-q-regen-comment", "quizdelregenopen", "quizdelregensubmit"):
             assert needle in pomo_html, f"Missing {needle} in pomo.html"
-        for needle in ("#sp-q-regen-modal", ".sp-q-regen-card", ".sp-q-regen-chip.sp-on"):
+        for needle in ("#sp-q-regen-modal", ".sp-q-regen-card", ".sp-q-regen-chip.sp-on", "sp-quiz-in"):
             assert needle in pomo_css, f"Missing {needle} in pomo.css"
-        for needle in ("quizdelregen:", "quizregenmodal:", "meta.nid_profiles", 'e.target.tagName === "TEXTAREA"'):
+        for needle in (
+            "quizdelregen:",
+            "quizregenmodal:",
+            "meta.nid_profiles",
+            'e.target.tagName === "TEXTAREA"',
+            "document.documentElement.appendChild(root)",
+            "lastChartsSig",
+            "lastRenderedQuizKey",
+        ):
             assert needle in pomo_js, f"Missing {needle} in pomo.js"
+
+        # Verify InfoDialog version, link, and zero layout issues
+        info_dlg = mod.InfoDialog(mw)
+        info_dlg.show()
+        app.processEvents()
+        assert mod.ADDON_VERSION in info_dlg.version_label.text()
+        all_issues.extend(check_widget_layout("info_dialog", info_dlg))
+        info_dlg.close()
+
+        # Verify push() does NOT prepend _bootstrap_ui_js in 'review', and only once per load in 'overview'
+        rev_evals = []
+        ov_evals = []
+        orig_rev_eval = mw.reviewer.web.eval
+        orig_ov_eval = mw.overview.web.eval
+        mw.reviewer.web.eval = lambda js: rev_evals.append(js)
+        mw.overview.web.eval = lambda js: ov_evals.append(js)
+        try:
+            mw.state = "review"
+            pomo.mode = mod.SHORT
+            pomo.break_screen_hidden = False
+            pomo.push()
+            assert rev_evals and "document.getElementById('sp-injected-style')" not in rev_evals[-1]
+
+            mod.on_state_change("overview", "review")
+            mw.state = "overview"
+            pomo.push()
+            assert ov_evals and "document.documentElement.appendChild" in ov_evals[-1]
+            pomo.push()
+            assert "document.getElementById('sp-injected-style')" not in ov_evals[-1]
+        finally:
+            mw.reviewer.web.eval = orig_rev_eval
+            mw.overview.web.eval = orig_ov_eval
+            mw.state = "review"
 
         # State shortcut locking while regen modal is open
         class DummyShortcut:
@@ -780,19 +821,52 @@ def main() -> int:
         orig_regen_single = mod.quiz.regenerate_single_quiz
 
         try:
-            mw.col.find_notes = lambda q: (
-                [101, 102] if q == "deck:USMLE"
-                else ([300, 301] if q == "deck:Bio" else [101, 102, 300, 301])
-            )
+            find_calls = []
+
+            def scoped_find_notes(q: str):
+                find_calls.append(q)
+                assert q.startswith("nid:"), f"Expected nid-scoped query, got: {q}"
+                head, rest = q.split(" ", 1)
+                pool = [int(x) for x in head[4:].split(",") if x]
+                if "deck:USMLE" in rest:
+                    return [x for x in pool if x in {101, 102}]
+                if "deck:Bio" in rest:
+                    return [x for x in pool if x in {300, 301}]
+                return pool
+
+            mw.col.find_notes = scoped_find_notes
             cfg["quiz_profiles"] = [
                 {"id": "qp_u", "name": "USMLE", "enabled": True, "language": "en", "prompt": "USMLE PROMPT", "scope": "query", "query": "deck:USMLE"},
                 {"id": "qp_b", "name": "Bio", "enabled": True, "language": "it", "prompt": "BIO PROMPT", "scope": "query", "query": "deck:Bio"},
             ]
             cfg["quiz_critique_enabled"] = True
 
+            pomo._invalidate_break_caches()
             badge_meta = pomo._quiz_badge_meta(cfg)
             assert badge_meta["nid_profiles"]["101"] == "qp_u"
             assert badge_meta["nid_profiles"]["300"] == "qp_b"
+            calls_after_first = len(find_calls)
+            assert calls_after_first >= 1
+            # Repeat _quiz_badge_meta hit cache -> 0 new find_notes calls!
+            _ = pomo._quiz_badge_meta(cfg)
+            assert len(find_calls) == calls_after_first, "Expected _profile_partition_cache hit"
+
+            # Verify _break_stats_cache prevents repeated sched.counts() calls on consecutive pushes
+            orig_counts = mw.col.sched.counts
+            sched_calls = [0]
+
+            def counted_sched():
+                sched_calls[0] += 1
+                return orig_counts()
+
+            mw.col.sched.counts = counted_sched
+            try:
+                pomo._invalidate_break_caches()
+                pomo.push()
+                pomo.push()
+                assert sched_calls[0] == 1, f"Expected break stats cache hit (got {sched_calls[0]} calls)"
+            finally:
+                mw.col.sched.counts = orig_counts
 
             prof_calls = []
             prof_lock = mod.threading.Lock()

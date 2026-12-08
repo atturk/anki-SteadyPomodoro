@@ -567,20 +567,60 @@ class TestQuizModule(unittest.TestCase):
             ("qp_2", [5]),
         ])
 
-        # QuizBank preserves profile_id
+        # QuizBank preserves profile_id and provides zero-copy unanswered_note_ids()
         with tempfile.TemporaryDirectory() as tmp:
             b = quiz.QuizBank(str(Path(tmp) / "bank.json"))
-            saved = b.add_items([{
-                "question": "Test?",
-                "options": ["A", "B", "C", "D", "E"],
-                "correct_index": 0,
-                "explanation": "E",
-                "note_ids": [1],
-                "profile_id": "qp_2",
-            }])
+            saved = b.add_items([
+                {
+                    "question": "Test?",
+                    "options": ["A", "B", "C", "D", "E"],
+                    "correct_index": 0,
+                    "explanation": "E",
+                    "note_ids": [1],
+                    "profile_id": "qp_2",
+                },
+                {
+                    "question": "Test 2?",
+                    "options": ["A", "B", "C", "D", "E"],
+                    "correct_index": 1,
+                    "explanation": "E2",
+                    "note_ids": [2, 3],
+                    "profile_id": "qp_1",
+                },
+            ])
             self.assertEqual(saved[0]["profile_id"], "qp_2")
+            b.mark_answered(saved[1]["id"], True)
+            self.assertEqual(b.unanswered_note_ids(), [[1]])
             b2 = quiz.QuizBank(str(Path(tmp) / "bank.json"))
             self.assertEqual(b2.get(saved[0]["id"])["profile_id"], "qp_2")
+
+    def test_scoped_nid_partitioning_and_chunking(self):
+        self.assertEqual(quiz.build_scoped_query("deck:USMLE OR tag:high", [10, 20]), "nid:10,20 (deck:USMLE OR tag:high)")
+        queries_seen = []
+
+        def fake_scoped_find(q: str):
+            queries_seen.append(q)
+            if q.startswith("nid:"):
+                head, rest = q.split(" ", 1)
+                pool = [int(x) for x in head[4:].split(",") if x]
+                if "deck:USMLE" in rest:
+                    return [x for x in pool if x % 2 == 0]
+                return []
+            raise AssertionError(f"Unscoped query called in scope_to_pool mode: {q}")
+
+        pool_450 = list(range(1, 451))  # forces 3 chunks (200 + 200 + 50)
+        p_even = {"id": "qp_e", "name": "Even", "enabled": True, "scope": "query", "query": "deck:USMLE"}
+        p_all = {"id": "qp_all", "name": "Rest", "enabled": True, "scope": "all", "query": ""}
+
+        groups = quiz.partition_notes_by_profiles(
+            pool_450, [p_even, p_all], fake_scoped_find, scope_to_pool=True
+        )
+        self.assertEqual(len(queries_seen), 3, "Expected 3 chunks of <=200 nids and 0 queries for 'all'")
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[0][0]["id"], "qp_e")
+        self.assertEqual(groups[0][1], [x for x in pool_450 if x % 2 == 0])
+        self.assertEqual(groups[1][0]["id"], "qp_all")
+        self.assertEqual(groups[1][1], [x for x in pool_450 if x % 2 == 1])
 
 
 if __name__ == "__main__":

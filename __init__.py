@@ -11,6 +11,7 @@ import concurrent.futures
 import json
 import math
 import os
+import sys
 import threading
 import time
 import urllib.parse
@@ -84,6 +85,21 @@ except ImportError:  # very old Anki
 
 ADDON = __name__
 HERE = os.path.dirname(__file__)
+
+
+def _load_addon_version() -> str:
+    try:
+        with open(os.path.join(HERE, "manifest.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        ver = str(data.get("human_version") or "").strip()
+        if ver:
+            return ver
+    except Exception:
+        pass
+    return "0.3.1"
+
+
+ADDON_VERSION = _load_addon_version()
 
 
 def _run_on_main(fn) -> None:
@@ -620,6 +636,9 @@ class Pomodoro:
         self.quiz_regen_modal_open = False
         self._quiz_paused_timer = False
         self._quiz_last_session_nums: list[int] | None = None
+        self._need_bootstrap: bool = True
+        self._profile_partition_cache: tuple | None = None
+        self._break_stats_cache: tuple | None = None
 
         self.ticker = QTimer(mw)
         self.ticker.setInterval(500)
@@ -1084,6 +1103,90 @@ class Pomodoro:
                     raw_ids.append(v)
         return raw_ids
 
+    def _invalidate_break_caches(self) -> None:
+        self._profile_partition_cache = None
+        self._break_stats_cache = None
+
+    def _partition_notes_cached(
+        self, pool_nids: list[int], enabled_profiles: list[dict]
+    ) -> list[tuple[dict, list[int]]]:
+        unique_nids = list(dict.fromkeys(int(n) for n in (pool_nids or [])))
+        if not unique_nids or not enabled_profiles:
+            return []
+        prof_sig = tuple(
+            (
+                str(p.get("id") or ""),
+                bool(p.get("enabled", True)),
+                str(p.get("scope") or "all"),
+                str(p.get("query") or ""),
+            )
+            for p in enabled_profiles
+        )
+        key = (tuple(unique_nids), prof_sig)
+        cached = self._profile_partition_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        col = getattr(mw, "col", None)
+        find_fn = col.find_notes if col is not None else (lambda _q: [])
+        groups = quiz.partition_notes_by_profiles(
+            unique_nids, enabled_profiles, find_fn, scope_to_pool=True
+        )
+        self._profile_partition_cache = (key, groups)
+        return groups
+
+    def _cached_break_stats(self, c: dict) -> dict | None:
+        if self.mode == FOCUS or not c["break_stats"] or not getattr(mw, "col", None):
+            return None
+        col = mw.col
+        cur_deck_id = None
+        try:
+            decks = getattr(col, "decks", None)
+            if decks is not None and hasattr(decks, "current"):
+                cur = decks.current()
+                if isinstance(cur, dict):
+                    cur_deck_id = cur.get("id")
+        except Exception:
+            cur_deck_id = None
+        card_mode = bool(c.get("card_mode"))
+        card_target = max(1, int(c.get("card_target") or 20))
+        cycle = max(1, int(c["sessions_before_long_break"]))
+        avg_q = self.avg_quiz_sec_today()
+        key = (
+            self.mode,
+            self.completed,
+            self.cards_done,
+            len(self.today_log),
+            len(self.today_breaks),
+            int(self.session.ms),
+            tuple(self.session.buttons),
+            round(avg_q),
+            card_mode,
+            card_target,
+            cycle,
+            int(self.length(FOCUS)),
+            int(self.length(SHORT)),
+            int(self.length(LONG)),
+            cur_deck_id,
+            int(time.time() // 30),
+        )
+        cached = self._break_stats_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        res = self.session.payload(
+            col,
+            self.length(FOCUS),
+            card_mode=card_mode,
+            card_target=card_target,
+            completed=self.completed,
+            cycle=cycle,
+            short_break_sec=self.length(SHORT),
+            long_break_sec=self.length(LONG),
+            current_break_remaining=self.left(),
+            avg_quiz_sec_today=avg_q,
+        )
+        self._break_stats_cache = (key, res)
+        return res
+
     def start_quiz(self, session_nums: list[int] | None = None, force_new: bool = False) -> None:
         c = conf()
         if not c.get("quiz_enabled") or self.mode == FOCUS or _praying() or not c.get("break_screen") or self.break_screen_hidden:
@@ -1111,9 +1214,8 @@ class Pomodoro:
             return
 
         col = getattr(mw, "col", None)
-        find_fn = col.find_notes if col is not None else (lambda _q: [])
         try:
-            groups = quiz.partition_notes_by_profiles(pool_nids, enabled_profiles, find_fn)
+            groups = self._partition_notes_cached(pool_nids, enabled_profiles)
         except Exception as err:
             self.quiz_open = True
             self.quiz_loading = False
@@ -1276,10 +1378,9 @@ class Pomodoro:
                     return p
         enabled = [p for p in profiles if p.get("enabled", True)]
         nids = [int(n) for n in (item.get("note_ids") or [])]
-        col = getattr(mw, "col", None)
-        if nids and enabled and col is not None:
+        if nids and enabled and getattr(mw, "col", None) is not None:
             try:
-                groups = quiz.partition_notes_by_profiles(nids, enabled, col.find_notes)
+                groups = self._partition_notes_cached(nids, enabled)
                 if groups:
                     return groups[0][0]
             except Exception:
@@ -1539,12 +1640,10 @@ class Pomodoro:
                     all_nids.append(v)
             raw_session_nids["current"] = nids_cur
 
-        col = getattr(mw, "col", None)
-        find_fn = col.find_notes if col is not None else (lambda _q: [])
         nid_profiles: dict[str, str] = {}
         if all_nids and enabled_profiles:
             try:
-                groups = quiz.partition_notes_by_profiles(all_nids, enabled_profiles, find_fn)
+                groups = self._partition_notes_cached(all_nids, enabled_profiles)
                 for prof, matched in groups:
                     pid = prof["id"]
                     for nid in matched:
@@ -1556,11 +1655,7 @@ class Pomodoro:
         for k, nlist in raw_session_nids.items():
             session_nids[k] = [nid for nid in nlist if str(nid) in nid_profiles]
 
-        unanswered_bank = [
-            list(q.get("note_ids") or [])
-            for q in self.quiz_bank.all_items()
-            if q.get("status") == "unanswered" and (q.get("note_ids") or [])
-        ]
+        unanswered_bank = self.quiz_bank.unanswered_note_ids()
         return {
             "show_ready": show_ready,
             "show_generate": show_gen,
@@ -1616,6 +1711,7 @@ class Pomodoro:
         self._pending_natural_break = False
         self._end_tolerance_early()
         self._reset_quiz_state()
+        self._invalidate_break_caches()
         self.break_expired = False
         self.expired_at = 0.0
         self.cancel_post_break_telegram()
@@ -1646,6 +1742,7 @@ class Pomodoro:
         self._pending_natural_break = False
         self._end_tolerance_early()
         self._reset_quiz_state()
+        self._invalidate_break_caches()
         self._reset_break_tracking()
         self.break_expired = False
         self.expired_at = 0.0
@@ -1699,6 +1796,7 @@ class Pomodoro:
         self._undo_in_flight = False
         self._reset_quiz_state()
         self._reset_break_tracking()
+        self._invalidate_break_caches()
         self.break_expired = False
         self.expired_at = 0.0
         self.running = False
@@ -1740,6 +1838,7 @@ class Pomodoro:
         self.expired_at = 0.0
         self._end_tolerance_early()
         self._reset_quiz_state()
+        self._invalidate_break_caches()
         self._record_finished_break(ended_kind)
         self.cancel_post_break_telegram()
 
@@ -1853,6 +1952,7 @@ class Pomodoro:
         self._ensure_same_day()
         self._end_tolerance_early()
         self._reset_quiz_state()
+        self._invalidate_break_caches()
         self.break_expired = False
         self.expired_at = 0.0
         self.cancel_post_break_telegram()
@@ -2150,20 +2250,7 @@ class Pomodoro:
             if (is_expired and self.expired_at > 0)
             else 0.0,
             "message": message,
-            "stats": self.session.payload(
-                mw.col,
-                self.length(FOCUS),
-                card_mode=card_mode,
-                card_target=card_target,
-                completed=self.completed,
-                cycle=max(1, int(c["sessions_before_long_break"])),
-                short_break_sec=self.length(SHORT),
-                long_break_sec=self.length(LONG),
-                current_break_remaining=self.left(),
-                avg_quiz_sec_today=self.avg_quiz_sec_today(),
-            )
-            if self.mode != FOCUS and c["break_stats"] and getattr(mw, "col", None)
-            else None,
+            "stats": self._cached_break_stats(c),
             "today_log": self.today_log[-16:] if self.mode != FOCUS else [],
             "today_breaks": self.today_breaks[-16:] if self.mode != FOCUS else [],
             "break_on_time_tolerance": max(0, int(c.get("break_on_time_tolerance_seconds", 10))),
@@ -2197,10 +2284,11 @@ class Pomodoro:
             else ""
         )
         need_bootstrap = bool(
-            self.is_break_covered(preview)
-            or (self.mode != FOCUS and getattr(mw, "state", None) != "review")
+            getattr(mw, "state", None) != "review" and self._need_bootstrap
         )
         prefix = _bootstrap_ui_js() if need_bootstrap else ""
+        if need_bootstrap:
+            self._need_bootstrap = False
         self._eval(f"{prefix}{fix_opacity}window.SteadyPomo && SteadyPomo.sync({data})")
         _sync_reviewer_lock(preview)
         _refresh_menu(preview)
@@ -2413,20 +2501,30 @@ guard = PrayerGuard()
 # --------------------------------------------------------------------------- hooks
 
 
+_BOOTSTRAP_STATIC_HEAD: str | None = None
+_BOOTSTRAP_STATIC_TAIL: str | None = None
+
+
 def _bootstrap_ui_js() -> str:
-    """Dynamically injects Steady Pomodoro assets on pages that bypass webview_will_set_content (e.g. SvelteKit congrats)."""
+    """Dynamically injects Steady Pomodoro assets onto <html> on pages that bypass webview_will_set_content."""
+    global _BOOTSTRAP_STATIC_HEAD, _BOOTSTRAP_STATIC_TAIL
+    if _BOOTSTRAP_STATIC_HEAD is None or _BOOTSTRAP_STATIC_TAIL is None:
+        _BOOTSTRAP_STATIC_HEAD = (
+            "if (!window.SteadyPomo && document.head && document.documentElement) {\n"
+            f"  if (!document.getElementById('sp-injected-style')) {{ var _s = document.createElement('style'); _s.id = 'sp-injected-style'; _s.textContent = {json.dumps(CSS)}; document.head.appendChild(_s); }}\n"
+            f"  if (!document.getElementById('sp-root')) {{ var _w = document.createElement('div'); _w.innerHTML = {json.dumps(HTML)}; while (_w.firstChild) document.documentElement.appendChild(_w.firstChild); }}\n"
+            "  window.SteadyPomoGameSave = "
+        )
+        _BOOTSTRAP_STATIC_TAIL = (
+            ";\n"
+            f"  window.SteadyPomoWords = {json.dumps(WORDS)};\n"
+            f"  {GAMES_JS}\n"
+            f"  {SOUNDS_JS}\n"
+            f"  {JS}\n"
+            "}\n"
+        )
     saved = json.dumps(game_save).replace("</", "<\\/")
-    return (
-        "if (!window.SteadyPomo && document.head && document.body) {\n"
-        f"  if (!document.getElementById('sp-injected-style')) {{ var _s = document.createElement('style'); _s.id = 'sp-injected-style'; _s.textContent = {json.dumps(CSS)}; document.head.appendChild(_s); }}\n"
-        f"  if (!document.getElementById('sp-root')) {{ var _w = document.createElement('div'); _w.innerHTML = {json.dumps(HTML)}; while (_w.firstChild) document.body.appendChild(_w.firstChild); }}\n"
-        f"  window.SteadyPomoGameSave = {saved};\n"
-        f"  window.SteadyPomoWords = {json.dumps(WORDS)};\n"
-        f"  {GAMES_JS}\n"
-        f"  {SOUNDS_JS}\n"
-        f"  {JS}\n"
-        "}\n"
-    )
+    return f"{_BOOTSTRAP_STATIC_HEAD}{saved}{_BOOTSTRAP_STATIC_TAIL}"
 
 
 def on_webview_will_set_content(web_content, context) -> None:
@@ -2478,6 +2576,7 @@ def on_did_answer(reviewer, card, ease) -> None:
     pomo._ensure_same_day()
     # Only answers given while focusing count towards the session.
     if pomo.mode == FOCUS and getattr(mw, "col", None):
+        pomo._invalidate_break_caches()
         if pomo.cards_done == 0 and sum(pomo.session.buttons) == 0:
             pomo._focus_started_at = time.time()
         pomo.session.record(mw.col, card.id)
@@ -2512,6 +2611,7 @@ def on_state_did_undo(changes=None) -> None:
         return
     if pomo.mode != FOCUS:
         return
+    pomo._invalidate_break_caches()
     pomo.session.undo()
     if conf().get("card_mode"):
         pomo.cards_done = max(0, pomo.cards_done - 1)
@@ -2538,6 +2638,7 @@ def on_will_answer(ease_tuple, reviewer, card):
 
 
 def on_state_change(new_state: str, old_state: str) -> None:
+    pomo._need_bootstrap = new_state != "review"
     _sync_reviewer_lock()
     if new_state == "review":
         guard.check()
@@ -2550,6 +2651,8 @@ def on_state_change(new_state: str, old_state: str) -> None:
         if not c.get("card_mode") and c["pause_when_leaving_review"] and c["allow_pause"]:
             pomo.pause()
     if new_state in ("review", "overview", "deckBrowser") and pomo.mode != FOCUS:
+        if new_state != "review":
+            pomo._need_bootstrap = True
         QTimer.singleShot(80, pomo.push)
     else:
         _refresh_menu()
@@ -2684,6 +2787,9 @@ def _update_menubar_counter(c: dict) -> None:
         settings_act = QAction("Settings…", mw)
         settings_act.triggered.connect(lambda _checked=False: open_settings())
         _menubar_counter_menu.addAction(settings_act)
+        info_act = QAction("Info…", mw)
+        info_act.triggered.connect(lambda _checked=False: open_info())
+        _menubar_counter_menu.addAction(info_act)
         _menubar_counter_action = bar.addMenu(_menubar_counter_menu)
     else:
         _menubar_counter_menu.setTitle(text)
@@ -2772,6 +2878,10 @@ def setup_menu() -> None:
     settings = QAction("Settings…", mw)
     settings.triggered.connect(lambda _checked=False: open_settings())
     menu.addAction(settings)
+
+    info_act = QAction("Info…", mw)
+    info_act.triggered.connect(lambda _checked=False: open_info())
+    menu.addAction(info_act)
 
     menu.aboutToShow.connect(_refresh_menu)
     _menu_actions.update(toggle=toggle, break_screen=break_toggle, prayers=prayers)
@@ -5232,8 +5342,85 @@ class SettingsDialog(QDialog):
             tooltip("Prayer pauses need a location. Choose one in Settings \u2192 Prayer times.", period=5000)
 
         self.accept()
+        pomo._invalidate_break_caches()
         guard.check()
         pomo.push()
+
+
+class InfoDialog(QDialog):
+    """Minimal About / Info dialog displaying the current Steady Pomodoro build version."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent or mw)
+        self.setWindowTitle("Steady Pomodoro — Info")
+        self.setMinimumWidth(360)
+        self.resize(390, 260)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 22, 24, 18)
+        lay.setSpacing(10)
+
+        title = QLabel("Steady Pomodoro")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet("font-size: 18px; font-weight: 700;")
+        lay.addWidget(title)
+
+        ver_wrap = QWidget()
+        vw_lay = QHBoxLayout(ver_wrap)
+        vw_lay.setContentsMargins(0, 2, 0, 2)
+        vw_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.version_label = QLabel(f"v{ADDON_VERSION}")
+        self.version_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.version_label.setStyleSheet(
+            "font-size: 14px; font-weight: 600; color: #ffffff; "
+            "background-color: #4d8257; border-radius: 12px; padding: 4px 14px;"
+        )
+        vw_lay.addWidget(self.version_label)
+        lay.addWidget(ver_wrap)
+
+        subtitle = QLabel("Quiet Pomodoro timer & AI Qbank quiz companion for Anki.")
+        subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet("font-size: 12px; opacity: 0.72;")
+        lay.addWidget(subtitle)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setFrameShadow(QFrame.Shadow.Sunken)
+        lay.addWidget(sep)
+
+        try:
+            from anki.buildinfo import version as anki_ver
+        except Exception:
+            anki_ver = "–"
+        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+        bank_cnt = len(getattr(pomo.quiz_bank, "_items", []) or [])
+        meta = QLabel(
+            f"Anki {anki_ver} · Python {py_ver}\n"
+            f"Quiz Bank: {bank_cnt} saved · Package: {ADDON}"
+        )
+        meta.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        meta.setWordWrap(True)
+        meta.setStyleSheet("font-size: 11px; opacity: 0.58; line-height: 1.4;")
+        lay.addWidget(meta)
+
+        gh_link = QLabel(
+            '<a href="https://github.com/atturk/anki-SteadyPomodoro">'
+            "github.com/atturk/anki-SteadyPomodoro</a>"
+        )
+        gh_link.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        gh_link.setOpenExternalLinks(True)
+        gh_link.setStyleSheet("font-size: 11.5px;")
+        lay.addWidget(gh_link)
+
+        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        btns.rejected.connect(self.reject)
+        btns.accepted.connect(self.accept)
+        lay.addWidget(btns)
+
+
+def open_info(*_args) -> None:
+    InfoDialog(mw).exec()
 
 
 def open_settings(*_args, tab: int | None = None) -> None:
@@ -5420,12 +5607,18 @@ if hasattr(gui_hooks, "theme_did_change"):
     gui_hooks.theme_did_change.append(on_theme_change)
 if hasattr(gui_hooks, "overview_did_refresh"):
     gui_hooks.overview_did_refresh.append(
-        lambda _ov=None: QTimer.singleShot(30, pomo.push) if pomo.mode != FOCUS else None
+        lambda _ov=None: (
+            setattr(pomo, "_need_bootstrap", True),
+            QTimer.singleShot(30, pomo.push) if pomo.mode != FOCUS else None,
+        )
     )
 if getattr(getattr(mw, "web", None), "loadFinished", None) is not None:
     try:
         mw.web.loadFinished.connect(
-            lambda _ok=True: QTimer.singleShot(30, pomo.push) if pomo.mode != FOCUS else None
+            lambda _ok=True: (
+                setattr(pomo, "_need_bootstrap", True),
+                QTimer.singleShot(30, pomo.push) if pomo.mode != FOCUS else None,
+            )
         )
     except Exception:
         pass

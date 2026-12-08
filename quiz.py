@@ -897,17 +897,42 @@ def get_quiz_profiles(c: dict) -> list[dict]:
     ]
 
 
+def build_scoped_query(query: str, nids: list[int]) -> str:
+    """Restricts an Anki search query to a specific list of Note IDs."""
+    nid_str = ",".join(str(int(n)) for n in nids)
+    return f"nid:{nid_str} ({str(query or '').strip()})"
+
+
 def evaluate_profile_notes(
-    profile: dict, find_notes_fn: Callable[[str], Iterable[int]]
+    profile: dict,
+    find_notes_fn: Callable[[str], Iterable[int]],
+    *,
+    pool_nids: list[int] | None = None,
 ) -> set[int]:
-    """Evaluates a profile's card pool against Anki's find_notes callable."""
+    """
+    Evaluates a profile's card pool against Anki's find_notes callable.
+    When `pool_nids` is supplied, restricts search to `nid:...` chunks for O(pool) speed.
+    """
     scope = "query" if profile.get("scope") == "query" else "all"
     if scope == "all":
+        if pool_nids is not None:
+            return {int(x) for x in pool_nids}
         return {int(x) for x in find_notes_fn("")}
     query = str(profile.get("query") or "").strip()
     if not query:
         raise ValueError("Custom search query cannot be empty.")
-    return {int(x) for x in find_notes_fn(query)}
+    if pool_nids is None:
+        return {int(x) for x in find_notes_fn(query)}
+    unique_nids = list(dict.fromkeys(int(x) for x in pool_nids))
+    if not unique_nids:
+        return set()
+    pool_set = set(unique_nids)
+    matched: set[int] = set()
+    for start in range(0, len(unique_nids), 200):
+        chunk = unique_nids[start : start + 200]
+        scoped = build_scoped_query(query, chunk)
+        matched.update(int(x) for x in find_notes_fn(scoped))
+    return matched & pool_set
 
 
 def check_profile_overlaps(
@@ -961,6 +986,8 @@ def partition_notes_by_profiles(
     pool_nids: list[int],
     profiles: list[dict],
     find_notes_fn: Callable[[str], Iterable[int]],
+    *,
+    scope_to_pool: bool = False,
 ) -> list[tuple[dict, list[int]]]:
     """
     Partitions `pool_nids` across enabled `profiles` in top-to-bottom priority order.
@@ -975,14 +1002,21 @@ def partition_notes_by_profiles(
         prof = normalize_quiz_profile(raw_p, idx)
         if not prof["enabled"]:
             continue
+        remaining = [nid for nid in unique_pool if nid not in claimed]
+        if not remaining:
+            break
         if prof["scope"] == "all":
-            matched = [nid for nid in unique_pool if nid not in claimed]
+            matched = remaining
         else:
             try:
-                allowed = evaluate_profile_notes(prof, find_notes_fn)
+                allowed = evaluate_profile_notes(
+                    prof,
+                    find_notes_fn,
+                    pool_nids=(remaining if scope_to_pool else None),
+                )
             except Exception:
                 continue
-            matched = [nid for nid in unique_pool if nid in allowed and nid not in claimed]
+            matched = [nid for nid in remaining if nid in allowed]
         if matched:
             claimed.update(matched)
             groups.append((prof, matched))
@@ -1043,6 +1077,14 @@ class QuizBank:
 
     def all_items(self) -> list[dict]:
         return [dict(x) for x in self._items]
+
+    def unanswered_note_ids(self) -> list[list[int]]:
+        """Zero-copy projection returning `note_ids` lists for all unanswered quizzes."""
+        return [
+            list(item["note_ids"])
+            for item in self._items
+            if item.get("status") == "unanswered" and item.get("note_ids")
+        ]
 
     def get(self, quiz_id: str) -> dict | None:
         for item in self._items:
