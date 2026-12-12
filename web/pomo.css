@@ -547,6 +547,27 @@ html.sp-lock-scroll, html.sp-lock-scroll body {
   display: flex; justify-content: space-between; align-items: center; gap: 8px;
   margin-bottom: 7px;
 }
+.sp-chart-controls {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+}
+#sp-day-nav {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 2px; border-radius: 999px;
+  background: var(--sp-track); border: 1px solid var(--sp-hover-edge);
+}
+.sp-day-btn {
+  width: 21px; height: 21px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--sp-soft); cursor: pointer;
+  transition: color 0.14s ease, background-color 0.14s ease, opacity 0.14s ease;
+}
+.sp-day-btn:hover { color: var(--sp-ink); background: var(--sp-hover-bg); }
+.sp-day-btn.sp-off { opacity: 0.28; pointer-events: none; }
+.sp-day-btn.sp-on { color: var(--sp-accent); }
+.sp-day-btn svg {
+  width: 11px; height: 11px; display: block; fill: none; stroke: currentColor;
+  stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; pointer-events: none;
+}
 .sp-seg {
   position: relative;
   display: inline-grid;

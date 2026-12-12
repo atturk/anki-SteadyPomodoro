@@ -23,6 +23,7 @@
   var regenModalQuizId = "";
   var lastChartsSig = "";
   var lastRenderedQuizKey = "";
+  var lastViewedDay = "";
   var activeChartPage = 0;
   var sessionsHoverText = "";
   var timingHoverText = "";
@@ -175,7 +176,12 @@
       pendingDeleteQuizId = "";
       lastChartsSig = "";
       lastRenderedQuizKey = "";
+      lastViewedDay = "";
       activeChartPage = 0;
+    } else if ((s.viewed_day || "") !== lastViewedDay) {
+      lastViewedDay = s.viewed_day || "";
+      selectedSessions = {};
+      lastChartsSig = "";
     }
     var pr = s.prayer || {};
     var snd = s.sound || {};
@@ -242,6 +248,12 @@
     $("sp-break-hint").className = "sp-hint" + (m.kind ? " sp-msg-" + m.kind : "");
     $("sp-msg-nav").style.display = m.kind ? "" : "none";
     $("sp-msg-prev").classList.toggle("sp-off", !m.can_prev);
+    var dayPrevEl = $("sp-day-prev");
+    var dayTodayEl = $("sp-day-today");
+    var dayNextEl = $("sp-day-next");
+    if (dayPrevEl) dayPrevEl.classList.toggle("sp-off", !s.can_prev_day);
+    if (dayNextEl) dayNextEl.classList.toggle("sp-off", !s.can_next_day);
+    if (dayTodayEl) dayTodayEl.classList.toggle("sp-on", s.viewed_is_today !== false);
     showStats(s.stats, s.today_log, s.today_breaks);
     if (window.SteadyGames) window.SteadyGames.show(covered && s.game_on && !s.tolerance && !quizOpen);
     $("sp-break-toggle").title = s.running ? "Pause break" : "Start break";
@@ -362,8 +374,9 @@
     if (selNums.length) {
       for (var s = 0; s < selNums.length; s++) pushNids(sessMap[String(selNums[s])]);
     } else if (state.today_log && state.today_log.length) {
-      var latest = state.today_log[state.today_log.length - 1];
-      pushNids(sessMap[String(latest.num)]);
+      for (var ai = 0; ai < state.today_log.length; ai++) {
+        pushNids(sessMap[String(state.today_log[ai].num)]);
+      }
     } else if (sessMap.current) {
       pushNids(sessMap.current);
     }
@@ -459,19 +472,32 @@
     var chartHost = $("sp-st-chart");
     var hoverEl = $("sp-chart-hover");
     if (!pagerBox || !chartHost) return;
+    var carousel = pagerBox.querySelector(".sp-carousel");
 
     var items = Array.isArray(todayLog) ? todayLog : [];
     var brkList = Array.isArray(todayBreaks) ? todayBreaks : [];
+    var dayLbl = (state && state.viewed_day_label) || "Today";
+    var hasDayNav = !!(state && (state.can_prev_day || state.can_next_day));
     if (!items.length) {
       lastChartsSig = "";
       chartHost.innerHTML = "";
       chartHost.classList.remove("sp-hovering", "sp-has-selection");
-      pagerBox.style.display = "none";
+      if (carousel) carousel.style.display = "none";
+      if (hasDayNav) {
+        pagerBox.style.display = "block";
+        sessionsHoverText = dayLbl + " \u00b7 No sessions";
+        timingHoverText = sessionsHoverText;
+        if (hoverEl) hoverEl.textContent = sessionsHoverText;
+      } else {
+        pagerBox.style.display = "none";
+      }
       return;
     }
+    if (carousel) carousel.style.display = "";
     pagerBox.style.display = "block";
 
     var sigParts = [
+      String(state ? state.viewed_day : ""),
       String(state ? state.break_on_time_tolerance : ""),
       state && state.night ? "1" : "0"
     ];
@@ -481,7 +507,7 @@
     }
     for (var bsi = 0; bsi < brkList.length; bsi++) {
       var br = brkList[bsi];
-      sigParts.push([br.session_num, br.delta_sec, br.quiz_sec].join(":"));
+      sigParts.push([br.num, br.session_num, br.delta_sec, br.quiz_sec].join(":"));
     }
     var chartsSig = sigParts.join("|");
     if (chartsSig === lastChartsSig && chartHost.childNodes.length > 0) {
@@ -493,13 +519,15 @@
     chartHost.classList.remove("sp-hovering", "sp-has-selection");
 
     function fmtEntry(e) {
-      var s = "#" + e.num + " \u00b7 " + (e.cards || 0) + "c";
+      var s = dayLbl + " \u00b7 #" + e.num + " \u00b7 " + (e.cards || 0) + "c";
       if (e.retention != null) s += " \u00b7 " + e.retention + "%";
       if (e.ended_at) s += " \u00b7 " + e.ended_at;
       return s;
     }
     var colEls = [];
-    var defaultReadout = fmtEntry(items[items.length - 1]);
+    var defaultReadout = items.length > 1
+      ? (dayLbl + " \u00b7 All (" + items.length + ")")
+      : fmtEntry(items[0]);
     function refreshChartSelectionUI() {
       var selNums = getSelectedNums(items);
       var hasSel = selNums.length > 0;
@@ -509,7 +537,7 @@
         pair.el.classList.toggle("sp-col-selected", !!selectedSessions[pair.num]);
       }
       sessionsHoverText = hasSel
-        ? ("Pool: " + selNums.map(function (num) { return "#" + num; }).join(", "))
+        ? ("Pool: " + dayLbl + " " + selNums.map(function (num) { return "#" + num; }).join(", "))
         : defaultReadout;
       if (hoverEl && activeChartPage === 0) {
         hoverEl.textContent = sessionsHoverText;
@@ -757,10 +785,10 @@
     for (var k = 0; k < brkList.length; k++) {
       if (Number(brkList[k].delta_sec || 0) <= tol) onTimeCount++;
     }
-    var summaryParts = [];
+    var summaryParts = [((state && state.viewed_day_label) || "Today")];
     if (avgPace != null) summaryParts.push("Avg " + avgPace + "s/c");
     if (brkList.length) summaryParts.push("On time " + onTimeCount + "/" + brkList.length);
-    timingHoverText = summaryParts.join(" \u00b7 ") || "No timing data yet";
+    timingHoverText = summaryParts.join(" \u00b7 ");
     if (hoverEl && activeChartPage === 1) hoverEl.textContent = timingHoverText;
 
     function fmtDelta(sec) {

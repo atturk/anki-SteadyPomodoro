@@ -26,9 +26,12 @@ from aqt.qt import (
     QColor,
     QColorDialog,
     QComboBox,
+    QDate,
+    QDateEdit,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFont,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -54,6 +57,7 @@ from aqt.qt import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QTextCharFormat,
     QTime,
     QTimer,
     QVBoxLayout,
@@ -61,6 +65,11 @@ from aqt.qt import (
 )
 from aqt.reviewer import Reviewer
 from aqt.utils import showInfo, tooltip
+
+try:
+    from aqt.webview import AnkiWebView
+except ImportError:
+    AnkiWebView = None  # type: ignore[assignment]
 
 try:
     from aqt.overview import Overview
@@ -72,6 +81,7 @@ except ImportError:
     DeckBrowser = ()  # type: ignore[assignment]
 
 from . import coach
+from . import history
 from . import messages
 from . import prayer_times as pt
 from . import quiz
@@ -284,18 +294,19 @@ WORDS = _read("words.txt").strip()  # Daily word dictionary, 5-letter words run 
 GAME_FILE = os.path.join(HERE, "user_files", "games.json")
 COACH_FILE = os.path.join(HERE, "user_files", "focus_history.json")
 STATE_FILE = os.path.join(HERE, "user_files", "session_state.json")
+HISTORY_FILE = os.path.join(HERE, "user_files", "history.json")
 QUIZ_BANK_FILE = os.path.join(HERE, "user_files", "quiz_bank.json")
+
+
+def _rollover_hour() -> int:
+    col = getattr(mw, "col", None) if mw is not None else None
+    return history.get_rollover_hour(col)
 
 
 def _study_day_key() -> str:
     """Returns a stable YYYY-MM-DD key for Anki's current study day."""
-    try:
-        if mw is not None and getattr(mw, "col", None) and getattr(mw.col, "sched", None):
-            cutoff = int(mw.col.sched.day_cutoff)
-            return datetime.fromtimestamp(cutoff - 86400).strftime("%Y-%m-%d")
-    except Exception:
-        pass
-    return (datetime.now() - timedelta(hours=4)).strftime("%Y-%m-%d")
+    col = getattr(mw, "col", None) if mw is not None else None
+    return history.today_study_day(col)
 
 
 def _load_games() -> dict:
@@ -604,9 +615,11 @@ class Pomodoro:
         self._tg_sent_this_break: set = set()
         self._tg_post_timers: list[QTimer] = []
 
-        # Daily persistent state & log
+        # Daily persistent state & multi-day history log
+        self.history_store = history.HistoryStore(HISTORY_FILE)
         self.today_log: list[dict] = []
         self.today_breaks: list[dict] = []
+        self.viewed_day: str = ""
         self._loaded_day: str = ""
         self._focus_started_at: float = time.time()
 
@@ -636,6 +649,7 @@ class Pomodoro:
         self.quiz_regen_modal_open = False
         self._quiz_paused_timer = False
         self._quiz_last_session_nums: list[int] | None = None
+        self._quiz_last_day_key: str = ""
         self._need_bootstrap: bool = True
         self._profile_partition_cache: tuple | None = None
         self._break_stats_cache: tuple | None = None
@@ -652,6 +666,8 @@ class Pomodoro:
 
     def load_state(self) -> None:
         day = _study_day_key()
+        rollover = _rollover_hour()
+        self.history_store.load()
         try:
             with open(STATE_FILE, encoding="utf-8") as f:
                 data = json.load(f)
@@ -660,15 +676,22 @@ class Pomodoro:
         except (OSError, ValueError):
             data = {}
 
-        if data.get("day") == day:
+        saved_day = str(data.get("day") or "")
+        saved_log = data.get("today_log") if isinstance(data.get("today_log"), list) else []
+        saved_breaks = data.get("today_breaks") if isinstance(data.get("today_breaks"), list) else []
+        if saved_day and (saved_log or saved_breaks):
+            self.history_store.migrate_legacy_day(saved_day, saved_log, saved_breaks, rollover)
+
+        day_sessions = self.history_store.sessions_by_day(rollover).get(day, [])
+        day_breaks = self.history_store.breaks_by_day(rollover).get(day, [])
+
+        if saved_day == day:
             self._loaded_day = day
             self.completed = max(0, int(data.get("completed") or 0))
             self.cards_done = max(0, int(data.get("cards_done") or 0))
             self.session.from_dict(data.get("session_stats") or {})
-            raw_log = data.get("today_log")
-            self.today_log = list(raw_log) if isinstance(raw_log, list) else []
-            raw_breaks = data.get("today_breaks")
-            self.today_breaks = list(raw_breaks) if isinstance(raw_breaks, list) else []
+            self.today_log = day_sessions if day_sessions else list(saved_log)
+            self.today_breaks = day_breaks if day_breaks else list(saved_breaks)
             try:
                 self._focus_started_at = float(data.get("focus_started_at") or time.time())
             except (TypeError, ValueError):
@@ -685,26 +708,31 @@ class Pomodoro:
                     pass
         else:
             self._loaded_day = day
-            self.completed = 0
+            self.completed = len(day_sessions)
             self.cards_done = 0
             self.session.reset()
-            self.today_log = []
-            self.today_breaks = []
+            self.today_log = list(day_sessions)
+            self.today_breaks = list(day_breaks)
             self._focus_started_at = time.time()
             if self.mode == FOCUS and not self.running:
                 self.total = self.length(FOCUS)
                 self.remaining = self.total
             self.save_state()
+        self.viewed_day = ""
 
     def _ensure_same_day(self) -> None:
         day = _study_day_key()
         if self._loaded_day and day != self._loaded_day:
             self._loaded_day = day
-            self.completed = 0
+            self.viewed_day = ""
+            rollover = _rollover_hour()
+            day_sessions = self.history_store.sessions_by_day(rollover).get(day, [])
+            day_breaks = self.history_store.breaks_by_day(rollover).get(day, [])
+            self.completed = len(day_sessions)
             self.cards_done = 0
             self.session.reset()
-            self.today_log = []
-            self.today_breaks = []
+            self.today_log = list(day_sessions)
+            self.today_breaks = list(day_breaks)
             self._focus_started_at = time.time()
             if self.mode == FOCUS and not self.running:
                 self.total = self.length(FOCUS)
@@ -752,6 +780,7 @@ class Pomodoro:
 
     def _begin_break_tracking(self, target_sec: float) -> None:
         self.break_screen_hidden = False
+        self.viewed_day = ""
         self.break_started_wall = time.time()
         self.break_target_sec = max(1, int(round(target_sec)))
         self.break_paused_sec = 0.0
@@ -810,20 +839,22 @@ class Pomodoro:
             non_quiz = max(0, actual - quiz_s)
             delta = non_quiz - target
             num = int(self.today_log[-1]["num"]) if self.today_log else (len(self.today_breaks) + 1)
-            self.today_breaks.append(
-                {
-                    "num": num,
-                    "kind": kind if kind in (SHORT, LONG) else SHORT,
-                    "started_at": clock(datetime.fromtimestamp(self.break_started_wall)),
-                    "ended_at": clock(datetime.fromtimestamp(now)),
-                    "target_sec": target,
-                    "actual_sec": actual,
-                    "paused_sec": paused,
-                    "quiz_sec": quiz_s,
-                    "non_quiz_actual_sec": non_quiz,
-                    "delta_sec": delta,
-                }
-            )
+            b_entry = {
+                "num": num,
+                "kind": kind if kind in (SHORT, LONG) else SHORT,
+                "started_ts": self.break_started_wall,
+                "ended_ts": now,
+                "started_at": clock(datetime.fromtimestamp(self.break_started_wall)),
+                "ended_at": clock(datetime.fromtimestamp(now)),
+                "target_sec": target,
+                "actual_sec": actual,
+                "paused_sec": paused,
+                "quiz_sec": quiz_s,
+                "non_quiz_actual_sec": non_quiz,
+                "delta_sec": delta,
+            }
+            stored_b = self.history_store.add_break(b_entry)
+            self.today_breaks.append(stored_b)
         self._reset_break_tracking()
 
     # ---- helpers
@@ -846,6 +877,8 @@ class Pomodoro:
         if _praying():
             return True
         if self.mode == FOCUS or self.break_screen_hidden:
+            return False
+        if mw is not None and getattr(mw, "state", None) == "deckBrowser":
             return False
         c = conf()
         if preview:
@@ -1077,25 +1110,92 @@ class Pomodoro:
         if should_resume and self.mode != FOCUS and not self.break_expired and not self.running:
             self.start(by_user=False)
 
-    def _collect_quiz_note_ids(self, session_nums: list[int] | None) -> list[int]:
+    def active_viewed_day(self) -> str:
+        today_key = _study_day_key()
+        if self.viewed_day:
+            return self.viewed_day
+        return today_key
+
+    def _viewed_day_logs(self) -> tuple[str, list[dict], list[dict], bool, bool, str]:
+        today_key = _study_day_key()
+        rollover = _rollover_hour()
+        s_map = self.history_store.sessions_by_day(rollover)
+        b_map = self.history_store.breaks_by_day(rollover)
+        if self.today_log or today_key not in s_map:
+            s_map[today_key] = [dict(x) for x in self.today_log]
+        if self.today_breaks or today_key not in b_map:
+            b_map[today_key] = [dict(x) for x in self.today_breaks]
+        session_days = sorted(d for d, lst in s_map.items() if lst)
+        cur_day = self.viewed_day or today_key
+        if cur_day != today_key and cur_day not in s_map:
+            cur_day = today_key
+            self.viewed_day = ""
+        can_prev = any(d < cur_day for d in session_days)
+        can_next = cur_day < today_key
+        day_label = history.format_day_label(cur_day, today_key)
+        return cur_day, list(s_map.get(cur_day) or []), list(b_map.get(cur_day) or []), can_prev, can_next, day_label
+
+    def nav_history_day(self, direction: str) -> None:
+        if self.mode == FOCUS:
+            return
+        today_key = _study_day_key()
+        rollover = _rollover_hour()
+        s_map = self.history_store.sessions_by_day(rollover)
+        if self.today_log:
+            s_map[today_key] = [dict(x) for x in self.today_log]
+        session_days = sorted(d for d, lst in s_map.items() if lst)
+        cur_day = self.viewed_day or today_key
+        target_day = cur_day
+        if direction == "prev":
+            earlier = [d for d in session_days if d < cur_day]
+            if not earlier:
+                return
+            target_day = earlier[-1]
+        elif direction == "next":
+            if cur_day >= today_key:
+                return
+            later = [d for d in session_days if d > cur_day and d <= today_key]
+            target_day = later[0] if later else today_key
+        elif direction == "today":
+            target_day = today_key
+        else:
+            return
+        self.viewed_day = "" if target_day == today_key else target_day
+        self._profile_partition_cache = None
+        self.push()
+
+    def _collect_quiz_note_ids(
+        self, session_nums: list[int] | None, day_key: str | None = None
+    ) -> list[int]:
+        cur_day, day_sessions, _brk, _cp, _cn, _lbl = self._viewed_day_logs()
+        target_day = day_key or cur_day
+        if target_day != cur_day:
+            today_key = _study_day_key()
+            if target_day == today_key and self.today_log:
+                day_sessions = list(self.today_log)
+            else:
+                day_sessions = self.history_store.sessions_by_day(_rollover_hour()).get(target_day, [])
+
         raw_ids: list[int] = []
         seen: set[int] = set()
         if session_nums:
             wanted = set(int(x) for x in session_nums)
-            for entry in self.today_log:
+            for entry in day_sessions:
                 if int(entry.get("num") or 0) in wanted:
                     for nid in entry.get("note_ids") or []:
                         v = int(nid)
                         if v not in seen:
                             seen.add(v)
                             raw_ids.append(v)
-        elif self.today_log:
-            for nid in self.today_log[-1].get("note_ids") or []:
-                v = int(nid)
-                if v not in seen:
-                    seen.add(v)
-                    raw_ids.append(v)
-        if not raw_ids and not session_nums:
+        elif day_sessions:
+            # Default: ALL sessions of the viewed day (both Today and past days).
+            for entry in day_sessions:
+                for nid in entry.get("note_ids") or []:
+                    v = int(nid)
+                    if v not in seen:
+                        seen.add(v)
+                        raw_ids.append(v)
+        if not raw_ids and not session_nums and target_day == _study_day_key():
             for nid in self.session.note_ids:
                 v = int(nid)
                 if v not in seen:
@@ -1187,17 +1287,26 @@ class Pomodoro:
         self._break_stats_cache = (key, res)
         return res
 
-    def start_quiz(self, session_nums: list[int] | None = None, force_new: bool = False) -> None:
+    def start_quiz(
+        self,
+        session_nums: list[int] | None = None,
+        force_new: bool = False,
+        day_key: str | None = None,
+    ) -> None:
         c = conf()
         if not c.get("quiz_enabled") or self.mode == FOCUS or _praying() or not c.get("break_screen") or self.break_screen_hidden:
             return
         if force_new and session_nums is None:
             session_nums = self._quiz_last_session_nums
+            if day_key is None:
+                day_key = self._quiz_last_day_key or self.active_viewed_day()
         else:
             self._quiz_last_session_nums = list(session_nums) if session_nums else None
+            day_key = day_key or self.active_viewed_day()
+            self._quiz_last_day_key = day_key
 
         self._pause_for_quiz()
-        pool_nids = self._collect_quiz_note_ids(session_nums)
+        pool_nids = self._collect_quiz_note_ids(session_nums, day_key=day_key)
 
         profiles = quiz.get_quiz_profiles(c)
         enabled_profiles = [p for p in profiles if p.get("enabled", True)]
@@ -1611,10 +1720,13 @@ class Pomodoro:
             p for p in quiz.get_quiz_profiles(c) if p.get("enabled", True)
         ]
 
+        today_key = _study_day_key()
+        cur_day, day_sessions, _day_breaks, _cp, _cn, _lbl = self._viewed_day_logs()
+
         raw_session_nids: dict[str, list[int]] = {}
         all_nids: list[int] = []
         seen_all: set[int] = set()
-        for entry in self.today_log[-16:]:
+        for entry in day_sessions[-16:]:
             num_key = str(int(entry.get("num") or 0))
             nids: list[int] = []
             seen: set[int] = set()
@@ -1627,7 +1739,7 @@ class Pomodoro:
                     seen_all.add(v)
                     all_nids.append(v)
             raw_session_nids[num_key] = nids
-        if not self.today_log and self.session.note_ids:
+        if cur_day == today_key and not day_sessions and self.session.note_ids:
             nids_cur: list[int] = []
             seen_cur: set[int] = set()
             for raw_id in self.session.note_ids:
@@ -1807,6 +1919,7 @@ class Pomodoro:
         self._pre_break_snapshot = None
         if snap.get("logged_session") and self.today_log:
             self.today_log.pop()
+            self.history_store.pop_last_session()
         self.mode = FOCUS
         self.completed = int(snap.get("completed", max(0, self.completed - 1)))
         self.session.undo()
@@ -1979,33 +2092,36 @@ class Pomodoro:
             if natural or cards_count > 0 or self.cards_done > 0:
                 ret = stats._pct(self.session.reviews_passed, self.session.reviews)
                 per_card = round(self.session.ms / 1000 / cards_count) if cards_count else None
-                now_dt = datetime.now()
-                start_ts = self.session.started_at or self._focus_started_at or time.time()
-                dur_sec = max(1, int(round(time.time() - start_ts)))
-                self.today_log.append(
-                    {
-                        "num": self.completed,
-                        "cycle_pos": (self.completed - 1) % every + 1,
-                        "cycle_len": every,
-                        "started_at": clock(datetime.fromtimestamp(start_ts)),
-                        "ended_at": clock(now_dt),
-                        "duration_sec": dur_sec,
-                        "mode": "cards" if c.get("card_mode") else "timer",
-                        "cards": self.cards_done if c.get("card_mode") else cards_count,
-                        "target": max(1, int(c.get("card_target") or 20))
-                        if c.get("card_mode")
-                        else int(c.get("focus_minutes") or 25),
-                        "retention": ret,
-                        "per_card": per_card,
-                        "again": self.session.buttons[0],
-                        "hard": self.session.buttons[1],
-                        "good": self.session.buttons[2],
-                        "easy": self.session.buttons[3],
-                        "new": self.session.new,
-                        "note_ids": list(self.session.note_ids),
-                        "break_kind": nxt,
-                    }
-                )
+                now_ts = time.time()
+                now_dt = datetime.fromtimestamp(now_ts)
+                start_ts = self.session.started_at or self._focus_started_at or now_ts
+                dur_sec = max(1, int(round(now_ts - start_ts)))
+                s_entry = {
+                    "num": self.completed,
+                    "cycle_pos": (self.completed - 1) % every + 1,
+                    "cycle_len": every,
+                    "started_ts": start_ts,
+                    "ended_ts": now_ts,
+                    "started_at": clock(datetime.fromtimestamp(start_ts)),
+                    "ended_at": clock(now_dt),
+                    "duration_sec": dur_sec,
+                    "mode": "cards" if c.get("card_mode") else "timer",
+                    "cards": self.cards_done if c.get("card_mode") else cards_count,
+                    "target": max(1, int(c.get("card_target") or 20))
+                    if c.get("card_mode")
+                    else int(c.get("focus_minutes") or 25),
+                    "retention": ret,
+                    "per_card": per_card,
+                    "again": self.session.buttons[0],
+                    "hard": self.session.buttons[1],
+                    "good": self.session.buttons[2],
+                    "easy": self.session.buttons[3],
+                    "new": self.session.new,
+                    "note_ids": list(self.session.note_ids),
+                    "break_kind": nxt,
+                }
+                stored_s = self.history_store.add_session(s_entry)
+                self.today_log.append(stored_s)
                 snap["logged_session"] = True
             if natural:
                 self._pre_break_snapshot = snap
@@ -2207,6 +2323,16 @@ class Pomodoro:
         expired_mode = (c.get("break_end_action") or "return") if is_expired else ""
         if is_expired and expired_mode not in ("blink", "stopwatch"):
             expired_mode = self.expired_action if self.expired_action in ("blink", "stopwatch") else "stopwatch"
+        in_deck_browser = bool(mw is not None and getattr(mw, "state", None) == "deckBrowser")
+        cover_visible = bool(c["break_screen"]) and not self.break_screen_hidden and not in_deck_browser
+        if self.mode != FOCUS:
+            cur_day, day_sessions, day_breaks, can_prev, can_next, day_label = self._viewed_day_logs()
+            today_key = _study_day_key()
+            viewed_is_today = cur_day == today_key
+        else:
+            cur_day, day_sessions, day_breaks, can_prev, can_next, day_label, viewed_is_today = (
+                "", [], [], False, False, "Today", True
+            )
         return {
             "mode": self.mode,
             "in_review": bool(getattr(mw, "state", None) == "review"),
@@ -2230,7 +2356,7 @@ class Pomodoro:
             "opacity": max(5, min(100, int(c["idle_opacity"]))) / 100.0,
             "show_time": bool(c["show_time"]),
             "show_thread": bool(c["show_thread"]),
-            "break_screen": bool(c["break_screen"]) and not self.break_screen_hidden,
+            "break_screen": cover_visible,
             "tolerance": bool(self.is_tolerance_active()),
             "break_paused_manual": bool(
                 self.mode != FOCUS
@@ -2251,13 +2377,18 @@ class Pomodoro:
             else 0.0,
             "message": message,
             "stats": self._cached_break_stats(c),
-            "today_log": self.today_log[-16:] if self.mode != FOCUS else [],
-            "today_breaks": self.today_breaks[-16:] if self.mode != FOCUS else [],
+            "today_log": day_sessions[-16:] if self.mode != FOCUS else [],
+            "today_breaks": day_breaks[-16:] if self.mode != FOCUS else [],
+            "viewed_day": cur_day,
+            "viewed_day_label": day_label,
+            "viewed_is_today": viewed_is_today,
+            "can_prev_day": can_prev,
+            "can_next_day": can_next,
             "break_on_time_tolerance": max(0, int(c.get("break_on_time_tolerance_seconds", 10))),
-            "quiz_enabled": bool(c.get("quiz_enabled")) and bool(c.get("break_screen")) and not self.break_screen_hidden,
+            "quiz_enabled": bool(c.get("quiz_enabled")) and cover_visible,
             "quiz_badge_meta": self._quiz_badge_meta(c),
             "quiz": self._quiz_payload() if self.mode != FOCUS else None,
-            "game_on": bool(c["break_games"]) and bool(c["break_screen"]) and not self.break_screen_hidden,
+            "game_on": bool(c["break_games"]) and cover_visible,
             "night": night_mode(),
             "locked": self.mode == FOCUS and self.running and not c["allow_pause"] and not card_mode,
             "nudge": self.coach.nudge
@@ -2644,8 +2775,6 @@ def on_state_change(new_state: str, old_state: str) -> None:
         guard.check()
     if old_state == "review" and new_state == "overview" and pomo._pending_natural_break:
         pomo._consume_pending_natural_break()
-    if new_state == "deckBrowser" and old_state != "deckBrowser" and pomo.mode != FOCUS:
-        pomo.break_screen_hidden = True
     if old_state == "review" and new_state != "review":
         c = conf()
         if not c.get("card_mode") and c["pause_when_leaving_review"] and c["allow_pause"]:
@@ -2729,6 +2858,9 @@ def on_js_message(handled, message: str, context):
         "quizclose": pomo.close_quiz,
         "quiznext": pomo.next_quiz,
         "quizprev": pomo.prev_quiz,
+        "dayprev": lambda: pomo.nav_history_day("prev"),
+        "daynext": lambda: pomo.nav_history_day("next"),
+        "daytoday": lambda: pomo.nav_history_day("today"),
     }
     fn = actions.get(cmd)
     if fn:
@@ -2778,7 +2910,7 @@ def _update_menubar_counter(c: dict) -> None:
         skip_act.triggered.connect(pomo.skip)
         _menubar_counter_menu.addAction(skip_act)
         _menubar_counter_menu.addSeparator()
-        log_act = QAction("Today's session log…", mw)
+        log_act = QAction("Session log…", mw)
         log_act.triggered.connect(lambda _checked=False: open_settings(tab=LOG_TAB_INDEX))
         _menubar_counter_menu.addAction(log_act)
         quiz_bank_act = QAction("Quiz bank…", mw)
@@ -2867,7 +2999,7 @@ def setup_menu() -> None:
     prayers.triggered.connect(show_prayer_times)
     menu.addAction(prayers)
 
-    session_log = QAction("Today's session log…", mw)
+    session_log = QAction("Session log…", mw)
     session_log.triggered.connect(lambda _checked=False: open_settings(tab=LOG_TAB_INDEX))
     menu.addAction(session_log)
 
@@ -3516,18 +3648,739 @@ class QuizEditDialog(QDialog):
         }
 
 
-class QuizBankDialog(QDialog):
-    """Manage saved quizzes: filter by status/search, edit, reset to unanswered, or delete."""
+_open_quiz_review_dialogs: list["QuizReviewDialog"] = []
 
-    def __init__(self, parent=None) -> None:
+
+def _register_review_dialog(dlg: "QuizReviewDialog") -> None:
+    if dlg not in _open_quiz_review_dialogs:
+        _open_quiz_review_dialogs.append(dlg)
+    dlg.finished.connect(
+        lambda _res=0, d=dlg: _open_quiz_review_dialogs.remove(d)
+        if d in _open_quiz_review_dialogs
+        else None
+    )
+
+
+class QuizReviewDialog(QDialog):
+    """Floating quiz review window reusing the Qbank quiz panel outside breaks."""
+
+    _PANEL_HTML = """
+    <div id="sp-review-wrap">
+      <div class="sp-b-quiz" id="sp-quiz-panel" aria-live="polite">
+        <div class="sp-q-head">
+          <div class="sp-q-meta">
+            <span id="sp-q-counter">Quiz</span>
+            <span id="sp-q-more-badge">Adding new…</span>
+          </div>
+          <div class="sp-q-head-actions">
+            <span class="sp-q-icon-btn sp-q-del-btn" role="button" id="sp-q-del" data-local="quizdelask" title="Delete this quiz">
+              <svg viewBox="0 0 16 16"><path d="M3.2 4.4h9.6M6 4.4V3.1h4v1.3M4.8 4.4l.6 8.3h5.2l.6-8.3"/></svg>
+            </span>
+            <span class="sp-q-icon-btn" role="button" id="sp-q-close" data-local="close" title="Close quiz review window">
+              <svg viewBox="0 0 16 16"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>
+            </span>
+          </div>
+        </div>
+
+        <div id="sp-q-del-confirm">
+          <span>Remove this quiz?</span>
+          <div class="sp-q-del-actions">
+            <span class="sp-q-pill-btn" role="button" data-local="quizdelcancel">Cancel</span>
+            <span class="sp-q-pill-btn sp-q-accent" role="button" id="sp-q-del-regen-btn" data-local="quizdelregenopen">Delete &amp; Regenerate…</span>
+            <span class="sp-q-pill-btn sp-q-danger" role="button" data-local="quizdelconfirm">Delete</span>
+          </div>
+        </div>
+
+        <div id="sp-q-regen-modal" role="dialog" aria-modal="true" aria-labelledby="sp-q-regen-title">
+          <div class="sp-q-regen-card">
+            <div class="sp-q-regen-head">
+              <div id="sp-q-regen-title">Delete &amp; regenerate question</div>
+              <div class="sp-q-regen-sub">Only the flashcard(s) linked to this question will be sent to the AI.</div>
+            </div>
+            <div class="sp-q-regen-chips">
+              <span class="sp-q-regen-chip" role="button" data-local="quizregenchip" data-instruction="The correct answer or its keyword is revealed in the stem (word repeat / giveaway). Hide it and require clinical inference.">Answer in stem</span>
+              <span class="sp-q-regen-chip" role="button" data-local="quizregenchip" data-instruction="Too easy / 1st-order recall. Require 2-step clinical reasoning.">Too easy</span>
+              <span class="sp-q-regen-chip" role="button" data-local="quizregenchip" data-instruction="Distractors are weak or implausible. Write 5 realistic, homogeneous differentials.">Weak distractors</span>
+              <span class="sp-q-regen-chip" role="button" data-local="quizregenchip" data-instruction="Ambiguous or medically inaccurate relative to the source note. Make the single best answer clear and accurate.">Ambiguous / inaccurate</span>
+              <span class="sp-q-regen-chip" role="button" data-local="quizregenchip" data-instruction="Test a different clinical scenario, mechanism, or management angle from the source note(s).">Different angle</span>
+            </div>
+            <textarea id="sp-q-regen-comment" rows="3" placeholder="Optional instructions for the AI (e.g. don't mention the echo finding, ask about the downstream mechanism)…"></textarea>
+            <div class="sp-q-regen-actions">
+              <span class="sp-q-nav-btn" role="button" data-local="quizdelregencancel">Cancel</span>
+              <span class="sp-q-nav-btn sp-q-primary" role="button" data-local="quizdelregensubmit">Delete &amp; Regenerate</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="sp-q-skeleton">
+          <div class="sp-skel sp-skel-title"></div>
+          <div class="sp-skel sp-skel-line"></div>
+          <div class="sp-skel sp-skel-line"></div>
+          <div class="sp-skel sp-skel-line sp-short"></div>
+          <div class="sp-skel sp-skel-opt"></div>
+          <div class="sp-skel sp-skel-opt"></div>
+          <div class="sp-skel sp-skel-opt"></div>
+          <div class="sp-skel sp-skel-opt"></div>
+          <div class="sp-skel sp-skel-opt"></div>
+        </div>
+
+        <div id="sp-q-error"></div>
+
+        <div id="sp-q-body">
+          <div id="sp-q-stem"></div>
+          <div id="sp-q-options"></div>
+          <div id="sp-q-feedback">
+            <div id="sp-q-verdict"></div>
+            <div id="sp-q-explanation"></div>
+            <div id="sp-q-notes"></div>
+          </div>
+          <div class="sp-q-foot">
+            <span class="sp-q-nav-btn" role="button" id="sp-q-prev" data-local="prev">Previous</span>
+            <span class="sp-q-nav-btn sp-q-primary" role="button" id="sp-q-next" data-local="next">Next</span>
+          </div>
+        </div>
+
+        <div id="sp-q-done">
+          <div class="sp-q-done-icon">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 12.4l2.4 2.4 4.8-5.1"/></svg>
+          </div>
+          <div class="sp-q-done-title">Review complete!</div>
+          <div id="sp-q-done-score"></div>
+          <div class="sp-q-done-actions">
+            <span class="sp-q-nav-btn" role="button" data-local="prev">Review answers</span>
+            <span class="sp-q-nav-btn sp-q-primary" role="button" data-local="close">Done</span>
+          </div>
+        </div>
+      </div>
+    </div>
+    """
+
+    _REVIEW_JS = r"""
+    (function () {
+      var st = null;
+      var pendingDelId = "";
+      var regenModalId = "";
+      var $ = function (id) { return document.getElementById(id); };
+      function send(cmd) { if (typeof pycmd === "function") pycmd("spreview:" + cmd); }
+
+      function closeRegen() {
+        regenModalId = "";
+        var m = $("sp-q-regen-modal");
+        if (m) m.classList.remove("sp-open");
+        var ta = $("sp-q-regen-comment");
+        if (ta) ta.value = "";
+        var ch = document.querySelectorAll(".sp-q-regen-chip.sp-on");
+        for (var i = 0; i < ch.length; i++) ch[i].classList.remove("sp-on");
+      }
+
+      function submitRegen() {
+        if (!regenModalId) return;
+        var qid = regenModalId;
+        var parts = [];
+        var ch = document.querySelectorAll(".sp-q-regen-chip.sp-on");
+        for (var i = 0; i < ch.length; i++) {
+          var inst = (ch[i].dataset.instruction || ch[i].textContent || "").trim();
+          if (inst) parts.push("- " + inst);
+        }
+        var ta = $("sp-q-regen-comment");
+        if (ta && ta.value.trim()) parts.push(ta.value.trim());
+        closeRegen();
+        send("delregen:" + qid + ":" + encodeURIComponent(parts.join("\n")));
+      }
+
+      function render(q) {
+        st = q;
+        var root = $("sp-root");
+        if (root) root.classList.toggle("sp-night", !!(q && q.night));
+        if (!q) return;
+
+        var skel = $("sp-q-skeleton"), errBox = $("sp-q-error"), body = $("sp-q-body"),
+            doneBox = $("sp-q-done"), counter = $("sp-q-counter"),
+            moreBadge = $("sp-q-more-badge"), delBtn = $("sp-q-del"),
+            delConfirm = $("sp-q-del-confirm"), delRegenBtn = $("sp-q-del-regen-btn");
+
+        if (moreBadge) moreBadge.style.display = q.loading_more ? "inline-block" : "none";
+        skel.style.display = "none";
+        errBox.style.display = "none";
+        body.style.display = "none";
+        doneBox.style.display = "none";
+
+        var cur = q.current;
+        if (!cur || pendingDelId !== cur.id) pendingDelId = "";
+        if (regenModalId && (!cur || cur.id !== regenModalId || q.loading || q.regenerating || q.completed)) {
+          closeRegen();
+        }
+        if (delBtn) delBtn.style.display = (cur && !q.loading && !q.regenerating && !q.completed) ? "inline-flex" : "none";
+        if (delRegenBtn) delRegenBtn.style.display = (cur && cur.can_regen) ? "inline-block" : "none";
+        if (delConfirm) delConfirm.style.display = (pendingDelId && cur && pendingDelId === cur.id && !q.regenerating) ? "flex" : "none";
+
+        if (q.regenerating) { counter.textContent = "Regenerating question\u2026"; skel.style.display = "block"; return; }
+        if (q.loading) { counter.textContent = "Generating Qbank quiz\u2026"; skel.style.display = "block"; return; }
+        if (q.completed) {
+          counter.textContent = "Complete \u00b7 " + q.correct_count + "/" + q.total;
+          var pct = q.total > 0 ? Math.round((100 * q.correct_count) / q.total) : 0;
+          $("sp-q-done-score").textContent = "You answered " + q.correct_count + " of " + q.total + " correctly (" + pct + "%).";
+          doneBox.style.display = "block";
+          return;
+        }
+        if (q.error && !cur) { counter.textContent = "Quiz Review"; errBox.textContent = q.error; errBox.style.display = "block"; return; }
+        if (!cur) return;
+
+        counter.textContent = "Question " + (q.index + 1) + " of " + q.total +
+          (q.answered_count ? " \u00b7 Score " + q.correct_count + "/" + q.answered_count : "");
+        $("sp-q-stem").textContent = cur.question || "";
+
+        var optHost = $("sp-q-options");
+        optHost.innerHTML = "";
+        var opts = Array.isArray(cur.options) ? cur.options : [];
+        var answered = cur.chosen != null;
+        for (var idx = 0; idx < opts.length; idx++) {
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "sp-q-opt";
+          btn.dataset.local = "opt";
+          btn.dataset.quizId = cur.id;
+          btn.dataset.optIdx = String(idx);
+          if (answered) {
+            btn.classList.add("sp-q-locked");
+            if (idx === cur.correct_index) btn.classList.add("sp-q-correct");
+            else if (idx === cur.chosen) btn.classList.add("sp-q-wrong");
+            else btn.classList.add("sp-q-dim");
+          }
+          var letter = document.createElement("span");
+          letter.className = "sp-q-letter";
+          letter.textContent = String.fromCharCode(65 + idx);
+          var txt = document.createElement("span");
+          txt.textContent = opts[idx];
+          btn.appendChild(letter);
+          btn.appendChild(txt);
+          optHost.appendChild(btn);
+        }
+
+        var fbBox = $("sp-q-feedback");
+        if (answered) {
+          fbBox.style.display = "block";
+          var isOk = cur.chosen === cur.correct_index;
+          var verdictEl = $("sp-q-verdict");
+          verdictEl.textContent = isOk ? "Correct" : "Incorrect";
+          verdictEl.className = isOk ? "sp-v-ok" : "sp-v-bad";
+          $("sp-q-explanation").textContent = cur.explanation || "";
+          var notesHost = $("sp-q-notes");
+          notesHost.innerHTML = "";
+          var nids = Array.isArray(cur.note_ids) ? cur.note_ids : [];
+          for (var ni = 0; ni < nids.length; ni++) {
+            var pill = document.createElement("span");
+            pill.className = "sp-q-note-pill";
+            pill.setAttribute("role", "button");
+            pill.dataset.local = "note";
+            pill.dataset.nid = String(nids[ni]);
+            pill.textContent = "Note #" + (ni + 1);
+            pill.title = "Open linked flashcard in Anki Browser";
+            notesHost.appendChild(pill);
+          }
+        } else {
+          fbBox.style.display = "none";
+        }
+        $("sp-q-prev").classList.toggle("sp-off", q.index <= 0);
+        $("sp-q-next").textContent = (q.index + 1 >= q.total) ? "Finish" : "Next";
+        body.style.display = "block";
+      }
+
+      document.addEventListener("click", function (e) {
+        var modal = $("sp-q-regen-modal");
+        if (regenModalId && modal && e.target === modal) { closeRegen(); return; }
+        var el = e.target.closest("[data-local]");
+        if (!el) return;
+        var act = el.dataset.local;
+        if (act === "opt") { if (!el.classList.contains("sp-q-locked")) send("answer:" + el.dataset.quizId + ":" + el.dataset.optIdx); }
+        else if (act === "prev") send("prev");
+        else if (act === "next") send("next");
+        else if (act === "close") send("close");
+        else if (act === "note") send("note:" + el.dataset.nid);
+        else if (act === "quizdelask") { if (st && st.current) { pendingDelId = st.current.id; render(st); } }
+        else if (act === "quizdelcancel") { pendingDelId = ""; if (st) render(st); }
+        else if (act === "quizdelconfirm") { if (pendingDelId) { var id = pendingDelId; pendingDelId = ""; send("delete:" + id); } }
+        else if (act === "quizdelregenopen") {
+          if (st && st.current) {
+            pendingDelId = "";
+            regenModalId = st.current.id;
+            var ta = $("sp-q-regen-comment"); if (ta) ta.value = "";
+            var ch = document.querySelectorAll(".sp-q-regen-chip.sp-on");
+            for (var i = 0; i < ch.length; i++) ch[i].classList.remove("sp-on");
+            if (modal) modal.classList.add("sp-open");
+            render(st);
+            setTimeout(function () { if (ta) ta.focus(); }, 0);
+          }
+        }
+        else if (act === "quizregenchip") el.classList.toggle("sp-on");
+        else if (act === "quizdelregencancel") closeRegen();
+        else if (act === "quizdelregensubmit") submitRegen();
+      });
+
+      window.addEventListener("keydown", function (e) {
+        if (e.target && (e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT")) {
+          if (e.key === "Escape") { e.preventDefault(); closeRegen(); }
+          else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); submitRegen(); }
+          return;
+        }
+        if (regenModalId && e.key === "Escape") { e.preventDefault(); closeRegen(); return; }
+        if ((e.key === " " || e.code === "Space") && st && !st.loading && !st.completed && st.current && st.current.chosen != null) {
+          e.preventDefault();
+          send("next");
+        }
+      });
+
+      window.SteadyReview = { render: render };
+    })();
+    """
+
+    def __init__(self, parent=None, title: str = "Steady Pomodoro — Quiz Review", on_change=None) -> None:
+        super().__init__(parent or mw)
+        self.setWindowTitle(title)
+        self.setMinimumSize(560, 460)
+        self.resize(760, 620)
+        self.items: list[dict] = []
+        self.index: int = 0
+        self.answers: dict[str, int] = {}
+        self.completed: bool = False
+        self.loading: bool = False
+        self.loading_more: bool = False
+        self.regenerating_id: str = ""
+        self.error: str = ""
+        self._gen_id: int = 0
+        self._on_change = on_change
+        self._page_ready = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        if AnkiWebView is not None:
+            self._web = AnkiWebView(self)
+            self._web.set_bridge_command(self._on_bridge_cmd, self)
+            if hasattr(self._web, "loadFinished"):
+                self._web.loadFinished.connect(self._on_web_loaded)
+            lay.addWidget(self._web, 1)
+            night_cls = " sp-night" if night_mode() else ""
+            bg = "#222427" if night_mode() else "#f8f9fa"
+            html_doc = (
+                "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                f"<style>{CSS}"
+                f"html, body {{ margin: 0; padding: 0; height: 100%; background: {bg}; }}"
+                "#sp-root { min-height: 100%; display: flex; align-items: stretch; justify-content: center; padding: 14px; box-sizing: border-box; }"
+                "#sp-review-wrap { width: 100%; max-width: 720px; display: flex; flex-direction: column; }"
+                "#sp-review-wrap .sp-b-quiz { display: flex; flex-direction: column; width: 100%; }"
+                "#sp-review-wrap #sp-quiz-panel { max-height: calc(100vh - 28px); animation: none; }"
+                f"</style></head><body><div id='sp-root' class='{night_cls}'>"
+                f"{self._PANEL_HTML}</div><script>{self._REVIEW_JS}</script></body></html>"
+            )
+            self._web.setHtml(html_doc)
+        else:
+            self._web = None
+            self._fallback_lbl = QLabel("Quiz Review")
+            self._fallback_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lay.addWidget(self._fallback_lbl, 1)
+
+    @classmethod
+    def from_selected_quizzes(cls, items: list[dict], parent=None, on_change=None) -> "QuizReviewDialog":
+        dlg = cls(parent=parent, title=f"Steady Pomodoro — Quiz Review ({len(items)})", on_change=on_change)
+        presented = [quiz.shuffle_quiz_options(dict(q)) for q in (items or [])]
+        dlg.items = quiz.shuffle_quizzes(presented)
+        dlg._push()
+        return dlg
+
+    @classmethod
+    def from_note_ids(
+        cls,
+        note_ids: list[int],
+        title_label: str = "",
+        parent=None,
+        on_change=None,
+    ) -> "QuizReviewDialog":
+        title = f"Steady Pomodoro — Quiz Review ({title_label})" if title_label else "Steady Pomodoro — Quiz Review"
+        dlg = cls(parent=parent, title=title, on_change=on_change)
+        dlg.start_for_notes(note_ids)
+        return dlg
+
+    def start_for_notes(self, note_ids: list[int]) -> None:
+        c = conf()
+        profiles = quiz.get_quiz_profiles(c)
+        enabled_profiles = [p for p in profiles if p.get("enabled", True)]
+        if not enabled_profiles:
+            self.error = "No active quiz profiles. Add or enable one in Settings → Quiz."
+            self._push()
+            return
+        col = getattr(mw, "col", None)
+        try:
+            groups = pomo._partition_notes_cached(note_ids, enabled_profiles)
+        except Exception as err:
+            self.error = f"Invalid filter query: {err}"
+            self._push()
+            return
+        if not note_ids or not groups:
+            self.error = "No flashcards in this selection match your active Quiz profile(s)."
+            self._push()
+            return
+
+        all_recycled: list[dict] = []
+        seen_ids: set[str] = set()
+        tasks: list[tuple[dict, list[dict], int, int]] = []
+        for prof, group_nids in groups:
+            rec_g, uncov_g, min_g, max_g = pomo.quiz_bank.plan_quiz_session(group_nids, force_new=False)
+            for item in rec_g:
+                qid = str(item.get("id") or "")
+                if qid not in seen_ids:
+                    seen_ids.add(qid)
+                    all_recycled.append(item)
+            notes_g: list[dict] = []
+            if uncov_g and col is not None:
+                for nid in uncov_g:
+                    try:
+                        note = col.get_note(int(nid))
+                        pl = quiz.extract_note_payload(note)
+                        if pl:
+                            notes_g.append(pl)
+                    except Exception:
+                        continue
+            if notes_g and max_g > 0:
+                tasks.append((prof, notes_g, min(min_g, len(notes_g)), min(max_g, len(notes_g))))
+
+        self._gen_id += 1
+        gen_id = self._gen_id
+        self.error = ""
+        self.answers = {}
+        self.completed = False
+        self.index = 0
+        self.items = quiz.shuffle_quizzes([quiz.shuffle_quiz_options(q) for q in all_recycled])
+        if not tasks:
+            self.loading = False
+            self.loading_more = False
+            if not self.items:
+                self.error = "Could not extract note content for quiz generation."
+            self._push()
+            return
+
+        self.loading = len(all_recycled) == 0
+        self.loading_more = len(all_recycled) > 0
+        self._push()
+
+        preset = str(c.get("quiz_llm_preset") or "openrouter")
+        base_url = str(c.get("quiz_llm_base_url") or "")
+        api_key = str(c.get("quiz_llm_api_key") or "")
+        model = str(c.get("quiz_llm_model") or "")
+        structured = bool(c.get("quiz_llm_structured_output"))
+        critique_pass = bool(c.get("quiz_critique_enabled", False))
+
+        def _run_task(task: tuple[dict, list[dict], int, int]) -> list[dict]:
+            prof, nlist, lo, hi = task
+            res = quiz.generate_quizzes_for_notes(
+                nlist, lo, hi,
+                base_url=base_url, api_key=api_key, model=model,
+                base_prompt=str(prof.get("prompt") or ""),
+                language=str(prof.get("language") or "it"),
+                preset=preset, structured_output=structured, critique_pass=critique_pass,
+            )
+            for item in res:
+                item["profile_id"] = prof["id"]
+            return res
+
+        def worker() -> None:
+            generated: list[dict] = []
+            errs: list[str] = []
+            if len(tasks) == 1:
+                try:
+                    generated.extend(_run_task(tasks[0]))
+                except Exception as exc:
+                    errs.append(str(exc))
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
+                    fut_map = {pool.submit(_run_task, t): t[0]["name"] for t in tasks}
+                    for fut in concurrent.futures.as_completed(fut_map):
+                        try:
+                            generated.extend(fut.result())
+                        except Exception as exc:
+                            errs.append(f"{fut_map[fut]}: {exc}")
+
+            err_msg = "; ".join(errs)
+
+            def finish() -> None:
+                self._on_batch_generated(gen_id, generated, err_msg)
+
+            _run_on_main(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_batch_generated(self, gen_id: int, generated: list[dict], err_msg: str) -> None:
+        saved = pomo.quiz_bank.add_items(generated) if generated else []
+        if saved:
+            self._notify_change()
+        if gen_id != self._gen_id:
+            return
+        self.loading = False
+        self.loading_more = False
+        if saved:
+            new_items = quiz.shuffle_quizzes(saved)
+            if self.items:
+                keep = max(0, min(len(self.items), self.index + 1))
+                tail = self.items[keep:] + new_items
+                self.items = self.items[:keep] + quiz.shuffle_quizzes(tail)
+            else:
+                self.items = new_items
+        if err_msg:
+            if not self.items:
+                self.error = err_msg
+            else:
+                tooltip(f"Could not generate additional quizzes: {err_msg}", period=2800)
+        elif not saved and not self.items:
+            self.error = "No quizzes were returned by the model."
+        self._push()
+
+    def _notify_change(self) -> None:
+        if callable(self._on_change):
+            try:
+                self._on_change()
+            except Exception:
+                pass
+
+    def _on_web_loaded(self, _ok: bool = True) -> None:
+        self._page_ready = True
+        self._push()
+
+    def state_payload(self) -> dict:
+        idx = max(0, min(self.index, max(0, len(self.items) - 1)))
+        cur = self.items[idx] if self.items else None
+        ans_cnt = sum(1 for q in self.items if q["id"] in self.answers)
+        ok_cnt = sum(
+            1 for q in self.items if q["id"] in self.answers and self.answers[q["id"]] == int(q["correct_index"])
+        )
+        cur_pl = None
+        if cur is not None:
+            chosen = self.answers.get(cur["id"])
+            cur_pl = {
+                "id": cur["id"],
+                "question": cur["question"],
+                "options": cur["options"],
+                "correct_index": int(cur["correct_index"]),
+                "chosen": chosen,
+                "explanation": cur["explanation"] if chosen is not None else "",
+                "note_ids": cur["note_ids"] if chosen is not None else [],
+                "can_regen": bool(cur.get("note_ids")),
+            }
+        return {
+            "night": night_mode(),
+            "loading": self.loading,
+            "loading_more": self.loading_more,
+            "regenerating": bool(self.regenerating_id and cur is not None and cur["id"] == self.regenerating_id),
+            "error": self.error,
+            "index": idx,
+            "total": len(self.items),
+            "answered_count": ans_cnt,
+            "correct_count": ok_cnt,
+            "completed": self.completed,
+            "current": cur_pl,
+        }
+
+    def _push(self) -> None:
+        if self._web is not None and self._page_ready:
+            self._web.eval(f"window.SteadyReview && SteadyReview.render({json.dumps(self.state_payload())})")
+
+    def answer_quiz(self, quiz_id: str, opt_idx: int) -> None:
+        for item in self.items:
+            if item["id"] == quiz_id:
+                if quiz_id in self.answers:
+                    return
+                idx = max(0, min(len(item["options"]) - 1, int(opt_idx)))
+                self.answers[quiz_id] = idx
+                is_ok = idx == int(item["correct_index"])
+                item["status"] = "correct" if is_ok else "wrong"
+                pomo.quiz_bank.mark_answered(quiz_id, is_ok)
+                self._notify_change()
+                self._push()
+                return
+
+    def next_quiz(self) -> None:
+        if not self.items:
+            return
+        if self.index + 1 < len(self.items):
+            self.index += 1
+        else:
+            self.completed = True
+        self._push()
+
+    def prev_quiz(self) -> None:
+        if self.completed:
+            self.completed = False
+            self.index = max(0, len(self.items) - 1)
+            self._push()
+            return
+        if self.index > 0:
+            self.index -= 1
+            self._push()
+
+    def delete_quiz(self, quiz_id: str) -> None:
+        pomo.quiz_bank.delete_items([quiz_id])
+        self.items = [q for q in self.items if q["id"] != quiz_id]
+        self.answers.pop(quiz_id, None)
+        if not self.items and not self.loading:
+            self.error = "All quizzes in this session were deleted."
+        elif self.index >= len(self.items):
+            self.completed = True
+            self.index = max(0, len(self.items) - 1)
+        self._notify_change()
+        self._push()
+
+    def delete_and_regenerate_quiz(self, quiz_id: str, feedback: str = "") -> None:
+        if self.regenerating_id:
+            return
+        target = next((q for q in self.items if q["id"] == quiz_id), None)
+        if target is None:
+            return
+        col = getattr(mw, "col", None)
+        source_notes: list[dict] = []
+        if col is not None:
+            for nid in target.get("note_ids") or []:
+                try:
+                    note = col.get_note(int(nid))
+                    pl = quiz.extract_note_payload(note)
+                    if pl:
+                        source_notes.append(pl)
+                except Exception:
+                    continue
+        if not source_notes:
+            tooltip("No linked flashcards found for this question.", period=3000)
+            self._push()
+            return
+
+        c = conf()
+        prof = pomo._resolve_profile_for_quiz(target, c)
+        preset = str(c.get("quiz_llm_preset") or "openrouter")
+        base_url = str(c.get("quiz_llm_base_url") or "")
+        api_key = str(c.get("quiz_llm_api_key") or "")
+        model = str(c.get("quiz_llm_model") or "")
+        structured = bool(c.get("quiz_llm_structured_output"))
+        critique_pass = bool(c.get("quiz_critique_enabled", False))
+
+        self.regenerating_id = quiz_id
+        gen_id = self._gen_id
+        target_copy = dict(target)
+        prof_id = prof["id"]
+        prof_prompt = str(prof.get("prompt") or "")
+        prof_lang = str(prof.get("language") or "it")
+        self._push()
+
+        def worker() -> None:
+            new_item: dict | None = None
+            err_msg = ""
+            try:
+                new_item = quiz.regenerate_single_quiz(
+                    source_notes, target_copy, feedback=feedback,
+                    base_url=base_url, api_key=api_key, model=model,
+                    base_prompt=prof_prompt, language=prof_lang,
+                    preset=preset, structured_output=structured, critique_pass=critique_pass,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+
+            def finish() -> None:
+                self._on_single_regenerated(gen_id, quiz_id, prof_id, new_item, err_msg)
+
+            _run_on_main(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_single_regenerated(
+        self, gen_id: int, old_id: str, profile_id: str, new_item: dict | None, err_msg: str
+    ) -> None:
+        if self.regenerating_id == old_id:
+            self.regenerating_id = ""
+        if gen_id != self._gen_id:
+            return
+        if err_msg or not new_item:
+            tooltip(f"Could not regenerate question: {err_msg or 'No question returned'}", period=3500)
+            self._push()
+            return
+        new_item["profile_id"] = profile_id
+        pomo.quiz_bank.delete_items([old_id])
+        saved = pomo.quiz_bank.add_items([new_item])
+        if saved:
+            repl = saved[0]
+            self.answers.pop(old_id, None)
+            for idx, q in enumerate(self.items):
+                if q["id"] == old_id:
+                    self.items[idx] = repl
+                    break
+        self._notify_change()
+        self._push()
+
+    def _on_bridge_cmd(self, message: str):
+        if not isinstance(message, str) or not message.startswith("spreview:"):
+            return None
+        if message.startswith("spreview:delregen:"):
+            raw_parts = message.split(":", 3)
+            qid = raw_parts[2] if len(raw_parts) > 2 else ""
+            fb = urllib.parse.unquote(raw_parts[3]) if len(raw_parts) > 3 else ""
+            if qid:
+                QTimer.singleShot(0, lambda q=qid, f=fb: self.delete_and_regenerate_quiz(q, f))
+            return None
+        parts = message.split(":")
+        cmd = parts[1] if len(parts) > 1 else ""
+        if cmd == "answer" and len(parts) >= 4:
+            qid = parts[2]
+            try:
+                opt_idx = int(parts[3])
+            except ValueError:
+                return None
+            QTimer.singleShot(0, lambda q=qid, i=opt_idx: self.answer_quiz(q, i))
+        elif cmd == "delete" and len(parts) >= 3:
+            qid = parts[2]
+            QTimer.singleShot(0, lambda q=qid: self.delete_quiz(q))
+        elif cmd == "note" and len(parts) >= 3:
+            try:
+                nid = int(parts[2])
+            except ValueError:
+                return None
+            QTimer.singleShot(0, lambda n=nid: pomo.open_quiz_note(n))
+        elif cmd == "next":
+            QTimer.singleShot(0, self.next_quiz)
+        elif cmd == "prev":
+            QTimer.singleShot(0, self.prev_quiz)
+        elif cmd == "close":
+            QTimer.singleShot(0, self.close)
+        return None
+
+
+class QuizBankDialog(QDialog):
+    """Manage saved quizzes: filter by status/search/notes, edit, reset, delete, or review selected."""
+
+    def __init__(
+        self,
+        parent=None,
+        *,
+        note_ids_filter: set[int] | None = None,
+        filter_label: str = "",
+    ) -> None:
         super().__init__(parent or mw)
         self.setWindowTitle("Steady Pomodoro — Quiz Bank")
-        self.setMinimumSize(660, 480)
-        self.resize(720, 540)
+        self.setMinimumSize(680, 480)
+        self.resize(740, 560)
+        self._note_ids_filter: set[int] | None = (
+            {int(x) for x in note_ids_filter} if note_ids_filter is not None else None
+        )
+        self._ext_filter_label = str(filter_label or "").strip()
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 14, 16, 14)
         outer.setSpacing(10)
+
+        self.ext_filter_bar = QWidget()
+        ef_lay = QHBoxLayout(self.ext_filter_bar)
+        ef_lay.setContentsMargins(0, 0, 0, 0)
+        ef_lay.setSpacing(8)
+        self.ext_filter_lbl = _note_label()
+        self.ext_filter_clear_btn = QPushButton("Clear day/session filter")
+        self.ext_filter_clear_btn.clicked.connect(self._clear_note_filter)
+        ef_lay.addWidget(self.ext_filter_lbl, 1)
+        ef_lay.addWidget(self.ext_filter_clear_btn)
+        outer.addWidget(self.ext_filter_bar)
+        self.ext_filter_bar.setVisible(self._note_ids_filter is not None)
 
         filter_row = QHBoxLayout()
         filter_row.setSpacing(8)
@@ -3570,24 +4423,21 @@ class QuizBankDialog(QDialog):
         btn_row.setSpacing(6)
         self.edit_btn = QPushButton("Edit…")
         self.reset_sel_btn = QPushButton("Reset selected")
-        self.reset_flt_btn = QPushButton("Reset filtered…")
-        self.del_sel_btn = QPushButton("Delete selected…")
-        self.clear_flt_btn = QPushButton("Clear filtered…")
+        self.del_sel_btn = QPushButton("Delete selected")
+        self.review_sel_btn = QPushButton("Review selected…")
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.accept)
 
         self.edit_btn.clicked.connect(self._edit_selected)
         self.reset_sel_btn.clicked.connect(self._reset_selected)
-        self.reset_flt_btn.clicked.connect(self._reset_filtered)
         self.del_sel_btn.clicked.connect(self._delete_selected)
-        self.clear_flt_btn.clicked.connect(self._clear_filtered)
+        self.review_sel_btn.clicked.connect(self._review_selected)
 
         for b in (
             self.edit_btn,
             self.reset_sel_btn,
-            self.reset_flt_btn,
             self.del_sel_btn,
-            self.clear_flt_btn,
+            self.review_sel_btn,
         ):
             btn_row.addWidget(b)
         btn_row.addStretch(1)
@@ -3599,11 +4449,20 @@ class QuizBankDialog(QDialog):
         self._visible_items: list[dict] = []
         self.refresh()
 
+    def _clear_note_filter(self) -> None:
+        self._note_ids_filter = None
+        self._ext_filter_label = ""
+        self.ext_filter_bar.setVisible(False)
+        self.refresh()
+
     def _filtered(self) -> list[dict]:
         status = self.status_combo.currentData() or "all"
         q = self.search_edit.text().strip().lower()
         out = []
         for item in pomo.quiz_bank.all_items():
+            if self._note_ids_filter is not None:
+                if not (set(item.get("note_ids") or []) & self._note_ids_filter):
+                    continue
             if status != "all" and item.get("status") != status:
                 continue
             if q:
@@ -3623,6 +4482,14 @@ class QuizBankDialog(QDialog):
     def refresh(self) -> None:
         all_items = pomo.quiz_bank.all_items()
         self._visible_items = self._filtered()
+        if self._note_ids_filter is not None:
+            self.ext_filter_bar.setVisible(True)
+            lbl = self._ext_filter_label or "selected sessions"
+            self.ext_filter_lbl.setText(
+                f"Filtered by {lbl} · {len(self._visible_items)} matching quiz(zes)"
+            )
+        else:
+            self.ext_filter_bar.setVisible(False)
         self.table.setRowCount(len(self._visible_items))
         status_map = {"unanswered": "Pending", "correct": "Correct", "wrong": "Wrong"}
 
@@ -3662,12 +4529,10 @@ class QuizBankDialog(QDialog):
     def _sync_buttons(self) -> None:
         sel = self._selected_ids()
         has_sel = len(sel) > 0
-        has_vis = len(self._visible_items) > 0
         self.edit_btn.setEnabled(len(sel) == 1)
         self.reset_sel_btn.setEnabled(has_sel)
         self.del_sel_btn.setEnabled(has_sel)
-        self.reset_flt_btn.setEnabled(has_vis)
-        self.clear_flt_btn.setEnabled(has_vis)
+        self.review_sel_btn.setEnabled(has_sel)
 
     def _edit_selected(self) -> None:
         sel = self._selected_ids()
@@ -3688,20 +4553,6 @@ class QuizBankDialog(QDialog):
         pomo.quiz_bank.reset_items(quiz_ids=sel)
         self.refresh()
 
-    def _reset_filtered(self) -> None:
-        ids = [x["id"] for x in self._visible_items]
-        if not ids:
-            return
-        ans = QMessageBox.question(
-            self,
-            "Reset filtered quizzes",
-            f"Reset {len(ids)} filtered quiz(zes) back to Unanswered so they can recycle in upcoming breaks?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if ans == QMessageBox.StandardButton.Yes:
-            pomo.quiz_bank.reset_items(quiz_ids=ids)
-            self.refresh()
-
     def _delete_selected(self) -> None:
         sel = self._selected_ids()
         if not sel:
@@ -3716,19 +4567,26 @@ class QuizBankDialog(QDialog):
             pomo.quiz_bank.delete_items(sel)
             self.refresh()
 
-    def _clear_filtered(self) -> None:
-        ids = [x["id"] for x in self._visible_items]
-        if not ids:
+    def _review_selected(self) -> None:
+        sel = self._selected_ids()
+        if not sel:
             return
         ans = QMessageBox.question(
             self,
-            "Delete filtered quizzes",
-            f"Permanently delete all {len(ids)} filtered quiz(zes)?",
+            "Review selected quizzes",
+            f"Start a quiz review session with {len(sel)} selected quiz(zes)?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-        if ans == QMessageBox.StandardButton.Yes:
-            pomo.quiz_bank.delete_items(ids)
-            self.refresh()
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        items = [it for qid in sel for it in [pomo.quiz_bank.get(qid)] if it is not None]
+        if not items:
+            return
+        dlg = QuizReviewDialog.from_selected_quizzes(items, parent=self, on_change=self.refresh)
+        _register_review_dialog(dlg)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
 
 class SettingsDialog(QDialog):
@@ -4912,11 +5770,41 @@ class SettingsDialog(QDialog):
         outer.setContentsMargins(16, 14, 16, 14)
         outer.setSpacing(10)
 
+        self._highlighted_cal_dates: set[str] = set()
+        self._visible_log_entries: list[tuple[str, dict]] = []
+        self._visible_break_entries: list[tuple[str, dict]] = []
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        filter_lbl = QLabel("Filter:")
+        self.log_all_days_btn = QPushButton("All days")
+        self.log_all_days_btn.setCheckable(True)
+        self.log_all_days_btn.setChecked(True)
+        self.log_date_edit = QDateEdit()
+        self.log_date_edit.setCalendarPopup(True)
+        self.log_date_edit.setDisplayFormat("dd MMM yyyy")
+        today_qd = QDate.fromString(_study_day_key(), "yyyy-MM-dd")
+        self.log_date_edit.setDate(today_qd if today_qd.isValid() else QDate.currentDate())
+        self.log_today_btn = QPushButton("Today")
+        self.log_filter_summary = _note_label()
+
+        self.log_all_days_btn.clicked.connect(self._on_log_all_days)
+        self.log_date_edit.dateChanged.connect(self._on_log_date_changed)
+        self.log_today_btn.clicked.connect(self._on_log_today)
+
+        filter_row.addWidget(filter_lbl)
+        filter_row.addWidget(self.log_all_days_btn)
+        filter_row.addWidget(self.log_date_edit)
+        filter_row.addWidget(self.log_today_btn)
+        filter_row.addSpacing(6)
+        filter_row.addWidget(self.log_filter_summary, 1)
+        outer.addLayout(filter_row)
+
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(8)
         for attr, title in (
-            ("_kpi_sessions", "Sessions today"),
-            ("_kpi_cards", "Cards today"),
+            ("_kpi_sessions", "Sessions"),
+            ("_kpi_cards", "Cards"),
             ("_kpi_time", "Focus time"),
             ("_kpi_cycle", "Cycle status"),
         ):
@@ -4942,46 +5830,48 @@ class SettingsDialog(QDialog):
         sb_lay.addWidget(self.log_status_label)
         outer.addWidget(status_box)
 
-        outer.addWidget(_section_heading("Completed sessions today", top_margin=4))
+        outer.addWidget(_section_heading("Completed focus sessions", top_margin=4))
 
-        self.log_table = QTableWidget(0, 6)
+        self.log_table = QTableWidget(0, 8)
         self.log_table.setHorizontalHeaderLabels(
-            ["#", "Time", "Duration", "Cards", "Retention", "Break"]
+            ["Date", "#", "Time", "Duration", "Cards", "Retention", "Quizzes", "Break"]
         )
         self.log_table.setAlternatingRowColors(True)
         self.log_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.log_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.log_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.log_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.log_table.verticalHeader().setVisible(False)
         self.log_table.setShowGrid(False)
-        self.log_table.setMinimumHeight(150)
+        self.log_table.setMinimumHeight(140)
         hdr = self.log_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setStretchLastSection(False)
         self.log_table.itemSelectionChanged.connect(self._update_log_detail)
         outer.addWidget(self.log_table, 1)
 
         self.log_empty_label = _note_label(
-            "No completed focus sessions logged yet today. Finished sessions appear here "
-            "automatically and stay saved across Anki restarts."
+            "No completed focus sessions recorded for this view yet. Finished sessions "
+            "persist permanently across days and Anki restarts."
         )
         outer.addWidget(self.log_empty_label)
 
         self.log_detail_label = _note_label()
         outer.addWidget(self.log_detail_label)
 
-        outer.addWidget(_section_heading("Break punctuality today", top_margin=4))
+        outer.addWidget(_section_heading("Break punctuality", top_margin=4))
         self.breaks_summary_label = _note_label()
         outer.addWidget(self.breaks_summary_label)
 
-        self.breaks_table = QTableWidget(0, 6)
+        self.breaks_table = QTableWidget(0, 7)
         self.breaks_table.setHorizontalHeaderLabels(
-            ["#", "Kind", "Target", "Actual", "Quiz / Paused", "Delta"]
+            ["Date", "#", "Kind", "Target", "Actual", "Quiz / Paused", "Delta"]
         )
         self.breaks_table.setAlternatingRowColors(True)
         self.breaks_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -4989,33 +5879,111 @@ class SettingsDialog(QDialog):
         self.breaks_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.breaks_table.verticalHeader().setVisible(False)
         self.breaks_table.setShowGrid(False)
-        self.breaks_table.setMinimumHeight(110)
+        self.breaks_table.setMinimumHeight(105)
         bhdr = self.breaks_table.horizontalHeader()
         bhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         bhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         bhdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         bhdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        bhdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        bhdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        bhdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        bhdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        bhdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         bhdr.setStretchLastSection(False)
         outer.addWidget(self.breaks_table, 1)
 
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 2, 0, 0)
+        btn_row.setSpacing(6)
         self.log_reset_btn = QPushButton("Reset cycle")
         self.log_reset_btn.clicked.connect(self._reset_cycle_from_ui)
-        self.log_clear_btn = QPushButton("Clear today\u2019s log\u2026")
-        self.log_clear_btn.clicked.connect(self._clear_log_from_ui)
+        self.log_gen_quiz_btn = QPushButton("Generate quizzes…")
+        self.log_gen_quiz_btn.clicked.connect(self._generate_quizzes_from_log)
+        self.log_open_bank_btn = QPushButton("Open in Quiz Bank…")
+        self.log_open_bank_btn.clicked.connect(self._open_bank_from_log)
         btn_row.addWidget(self.log_reset_btn)
-        btn_row.addWidget(self.log_clear_btn)
         btn_row.addStretch(1)
+        btn_row.addWidget(self.log_gen_quiz_btn)
+        btn_row.addWidget(self.log_open_bank_btn)
         outer.addLayout(btn_row)
         return w
+
+    def _on_log_all_days(self) -> None:
+        self.log_all_days_btn.setChecked(True)
+        self._refresh_log_tab()
+
+    def _on_log_date_changed(self, *_args) -> None:
+        self.log_all_days_btn.setChecked(False)
+        self._refresh_log_tab()
+
+    def _on_log_today(self) -> None:
+        self.log_all_days_btn.setChecked(False)
+        today_qd = QDate.fromString(_study_day_key(), "yyyy-MM-dd")
+        self.log_date_edit.blockSignals(True)
+        self.log_date_edit.setDate(today_qd if today_qd.isValid() else QDate.currentDate())
+        self.log_date_edit.blockSignals(False)
+        self._refresh_log_tab()
+
+    def _highlight_log_calendar_dates(self, session_days: set[str]) -> None:
+        try:
+            cal = self.log_date_edit.calendarWidget()
+            if cal is None:
+                return
+            plain = QTextCharFormat()
+            for dk in list(self._highlighted_cal_dates):
+                qd = QDate.fromString(dk, "yyyy-MM-dd")
+                if qd.isValid():
+                    cal.setDateTextFormat(qd, plain)
+            fmt = QTextCharFormat()
+            fmt.setFontWeight(QFont.Weight.Bold)
+            fmt.setForeground(QColor("#4d8257"))
+            for dk in session_days:
+                qd = QDate.fromString(dk, "yyyy-MM-dd")
+                if qd.isValid():
+                    cal.setDateTextFormat(qd, fmt)
+            self._highlighted_cal_dates = set(session_days)
+        except Exception:
+            pass
 
     def _refresh_log_tab(self, *_args) -> None:
         if not hasattr(self, "log_table"):
             return
-        log = list(pomo.today_log)
+        today_key = _study_day_key()
+        rollover = _rollover_hour()
+        s_map = pomo.history_store.sessions_by_day(rollover)
+        b_map = pomo.history_store.breaks_by_day(rollover)
+        if pomo.today_log or today_key not in s_map:
+            s_map[today_key] = [dict(x) for x in pomo.today_log]
+        if pomo.today_breaks or today_key not in b_map:
+            b_map[today_key] = [dict(x) for x in pomo.today_breaks]
+
+        session_days = {d for d, lst in s_map.items() if lst}
+        self._highlight_log_calendar_dates(session_days)
+
+        show_all = self.log_all_days_btn.isChecked()
+        filter_day = None if show_all else self.log_date_edit.date().toString("yyyy-MM-dd")
+
+        sessions_flat: list[tuple[str, dict]] = []
+        breaks_flat: list[tuple[str, dict]] = []
+        if filter_day is None:
+            for dk in sorted(s_map.keys(), reverse=True):
+                for entry in reversed(s_map[dk]):
+                    sessions_flat.append((dk, entry))
+            for dk in sorted(b_map.keys(), reverse=True):
+                for br in reversed(b_map[dk]):
+                    breaks_flat.append((dk, br))
+            self.log_filter_summary.setText(f"Showing all days ({len(session_days)} day(s))")
+        else:
+            for entry in reversed(s_map.get(filter_day) or []):
+                sessions_flat.append((filter_day, entry))
+            for br in reversed(b_map.get(filter_day) or []):
+                breaks_flat.append((filter_day, br))
+            self.log_filter_summary.setText(
+                f"Showing {history.format_day_label(filter_day, today_key)}"
+            )
+
+        self._visible_log_entries = sessions_flat
+        self._visible_break_entries = breaks_flat
+
         every = max(1, int(self.cycle.value())) if hasattr(self, "cycle") else max(
             1, int(conf().get("sessions_before_long_break") or 4)
         )
@@ -5024,14 +5992,15 @@ class SettingsDialog(QDialog):
             1, int(conf().get("card_target") or 20)
         )
 
-        logged_cards = sum(int(e.get("cards") or 0) for e in log)
+        logged_cards = sum(int(e.get("cards") or 0) for _d, e in sessions_flat)
+        include_active = (filter_day is None or filter_day == today_key) and pomo.mode == FOCUS
         active_cards = (
             pomo.cards_done
-            if (is_cards and pomo.mode == FOCUS)
-            else (sum(pomo.session.buttons) if pomo.mode == FOCUS else 0)
+            if (is_cards and include_active)
+            else (sum(pomo.session.buttons) if include_active else 0)
         )
         total_cards = logged_cards + active_cards
-        total_sec = sum(int(e.get("duration_sec") or 0) for e in log)
+        total_sec = sum(int(e.get("duration_sec") or 0) for _d, e in sessions_flat)
         pos_in_cycle = (
             every
             if (pomo.mode != FOCUS and pomo.completed > 0 and pomo.completed % every == 0)
@@ -5039,7 +6008,7 @@ class SettingsDialog(QDialog):
         )
         sessions_left_to_long = every - pos_in_cycle
 
-        self._kpi_sessions.setText(str(len(log)))
+        self._kpi_sessions.setText(str(len(sessions_flat)))
         self._kpi_cards.setText(str(total_cards))
         self._kpi_time.setText(self._fmt_duration(total_sec) if total_sec else "0m")
         self._kpi_cycle.setText(f"{pos_in_cycle}/{every}")
@@ -5054,22 +6023,28 @@ class SettingsDialog(QDialog):
             when_long = "this session finishes the cycle" if sessions_left_to_long == 1 else f"Long break in {sessions_left_to_long} sessions"
             self.log_status_label.setText(
                 f"Active focus session #{pomo.completed + 1}: {prog}. "
-                f"Next break: {next_kind} ({when_long}). Progress persists across restarts."
+                f"Next break: {next_kind} ({when_long}). History persists across days & restarts."
             )
         else:
             break_lbl = PHASE_NAMES.get(pomo.mode, "Break")
             self.log_status_label.setText(
                 f"Currently in {break_lbl}. Cycle progress: {pos_in_cycle}/{every}. "
-                f"Next focus session will be #{pomo.completed + 1}. Progress persists across restarts."
+                f"Next focus session will be #{pomo.completed + 1}. History persists across days & restarts."
             )
 
-        self.log_table.setRowCount(len(log))
-        has_rows = len(log) > 0
+        bank_records = [
+            (q.get("status"), {int(n) for n in (q.get("note_ids") or [])})
+            for q in pomo.quiz_bank.all_items()
+            if q.get("note_ids")
+        ]
+
+        self.log_table.setRowCount(len(sessions_flat))
+        has_rows = len(sessions_flat) > 0
         self.log_table.setVisible(has_rows)
         self.log_empty_label.setVisible(not has_rows)
-        self.log_clear_btn.setEnabled(has_rows)
 
-        for row, entry in enumerate(log):
+        for row, (dk, entry) in enumerate(sessions_flat):
+            date_txt = history.format_day_label(dk, today_key)
             num_txt = f"#{int(entry.get('num') or row + 1)}"
             started = str(entry.get("started_at") or "–")
             ended = str(entry.get("ended_at") or "–")
@@ -5084,38 +6059,43 @@ class SettingsDialog(QDialog):
             )
             ret = entry.get("retention")
             ret_txt = f"{int(ret)}%" if ret is not None else "–"
+            sess_nids = {int(n) for n in (entry.get("note_ids") or [])}
+            if sess_nids:
+                total_q = sum(1 for _st, qn in bank_records if qn & sess_nids)
+                pend_q = sum(1 for st, qn in bank_records if st == "unanswered" and (qn & sess_nids))
+                q_txt = f"{pend_q}/{total_q}" if total_q > 0 else "0/0"
+            else:
+                q_txt = "–"
             brk = "Long" if entry.get("break_kind") == LONG else "Short"
 
-            for col, text in enumerate((num_txt, time_txt, dur_txt, cards_txt, ret_txt, brk)):
+            for col, text in enumerate((date_txt, num_txt, time_txt, dur_txt, cards_txt, ret_txt, q_txt, brk)):
                 item = QTableWidgetItem(text)
-                if col != 1:
+                if col != 2:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.log_table.setItem(row, col, item)
 
-        if has_rows:
-            self.log_table.selectRow(len(log) - 1)
+        self.log_table.clearSelection()
         self._update_log_detail()
 
-        breaks = list(pomo.today_breaks)
-        self.breaks_table.setRowCount(len(breaks))
-        has_breaks = len(breaks) > 0
+        self.breaks_table.setRowCount(len(breaks_flat))
+        has_breaks = len(breaks_flat) > 0
         self.breaks_table.setVisible(has_breaks)
-        self.log_clear_btn.setEnabled(has_rows or has_breaks)
         if not has_breaks:
             self.breaks_summary_label.setText(
-                "No completed breaks logged yet today. Real break duration, pauses, and quiz time appear here."
+                "No completed breaks logged for this view yet."
             )
         else:
             tol = max(0, int(self.break_on_time_tolerance.value())) if hasattr(self, "break_on_time_tolerance") else max(0, int(conf().get("break_on_time_tolerance_seconds", 10)))
-            on_time = sum(1 for b in breaks if int(b.get("delta_sec") or 0) <= tol)
-            avg_delta = round(sum(int(b.get("delta_sec") or 0) for b in breaks) / len(breaks))
-            avg_quiz = round(sum(int(b.get("quiz_sec") or 0) for b in breaks) / len(breaks))
+            on_time = sum(1 for _dk, b in breaks_flat if int(b.get("delta_sec") or 0) <= tol)
+            avg_delta = round(sum(int(b.get("delta_sec") or 0) for _dk, b in breaks_flat) / len(breaks_flat))
+            avg_quiz = round(sum(int(b.get("quiz_sec") or 0) for _dk, b in breaks_flat) / len(breaks_flat))
             d_sign = "+" if avg_delta > 0 else ""
             quiz_part = f" · avg quiz {avg_quiz // 60}:{avg_quiz % 60:02d}" if avg_quiz > 0 else ""
             self.breaks_summary_label.setText(
-                f"On time {on_time}/{len(breaks)} (\u2264{tol}s) · avg delta {d_sign}{avg_delta}s{quiz_part}"
+                f"On time {on_time}/{len(breaks_flat)} (\u2264{tol}s) · avg delta {d_sign}{avg_delta}s{quiz_part}"
             )
-            for row, b in enumerate(breaks):
+            for row, (dk, b) in enumerate(breaks_flat):
+                date_txt = history.format_day_label(dk, today_key)
                 num_txt = f"#{int(b.get('num') or row + 1)}"
                 kind_txt = "Long" if b.get("kind") == LONG else "Short"
                 t_sec = int(b.get("target_sec") or 0)
@@ -5137,10 +6117,10 @@ class SettingsDialog(QDialog):
                     if d_sec == 0
                     else (f"{'+' if d_sec > 0 else '-'}{abs_d // 60}:{abs_d % 60:02d}")
                 )
-                for col, text in enumerate((num_txt, kind_txt, tgt_txt, act_txt, qp_txt, d_txt)):
+                for col, text in enumerate((date_txt, num_txt, kind_txt, tgt_txt, act_txt, qp_txt, d_txt)):
                     item = QTableWidgetItem(text)
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    if col == 5:
+                    if col == 6:
                         if d_sec <= tol:
                             item.setForeground(QColor("#4d8257"))
                         elif d_sec <= max(60, tol):
@@ -5149,44 +6129,114 @@ class SettingsDialog(QDialog):
                             item.setForeground(QColor("#c4705a"))
                     self.breaks_table.setItem(row, col, item)
 
+    def _log_target_entries(self) -> list[tuple[str, dict]]:
+        rows = (
+            sorted({idx.row() for idx in self.log_table.selectionModel().selectedRows()})
+            if (hasattr(self, "log_table") and self.log_table.selectionModel())
+            else []
+        )
+        if rows:
+            return [
+                self._visible_log_entries[r]
+                for r in rows
+                if 0 <= r < len(self._visible_log_entries)
+            ]
+        return list(self._visible_log_entries)
+
     def _update_log_detail(self, *_args) -> None:
         if not hasattr(self, "log_detail_label"):
             return
-        log = list(pomo.today_log)
-        if not log:
+        targets = self._log_target_entries()
+        has_any_nids = any(bool(e.get("note_ids")) for _d, e in targets)
+        if hasattr(self, "log_gen_quiz_btn"):
+            self.log_gen_quiz_btn.setEnabled(has_any_nids and bool(conf().get("quiz_enabled", True)))
+        if hasattr(self, "log_open_bank_btn"):
+            self.log_open_bank_btn.setEnabled(has_any_nids)
+        if not self._visible_log_entries:
             self.log_detail_label.setText("")
             return
-        rows = self.log_table.selectionModel().selectedRows() if self.log_table.selectionModel() else []
-        idx = rows[0].row() if rows else (len(log) - 1)
-        if not (0 <= idx < len(log)):
+        rows = (
+            sorted({idx.row() for idx in self.log_table.selectionModel().selectedRows()})
+            if self.log_table.selectionModel()
+            else []
+        )
+        today_key = _study_day_key()
+        if len(rows) > 1:
+            sel_cards = sum(int(e.get("cards") or 0) for _d, e in targets)
+            sel_nids = {int(n) for _d, e in targets for n in (e.get("note_ids") or [])}
+            self.log_detail_label.setText(
+                f"{len(rows)} sessions selected · {sel_cards} cards · {len(sel_nids)} unique note(s)"
+            )
+            return
+        idx = rows[0] if rows else 0
+        if not (0 <= idx < len(self._visible_log_entries)):
             self.log_detail_label.setText("")
             return
-        e = log[idx]
+        dk, e = self._visible_log_entries[idx]
+        lbl = history.format_day_label(dk, today_key)
         per_card = f" · {int(e['per_card'])}s/card" if e.get("per_card") is not None else ""
         self.log_detail_label.setText(
-            f"Session #{int(e.get('num') or idx + 1)}: "
+            f"{lbl} #{int(e.get('num') or 1)}: "
             f"Again {int(e.get('again') or 0)} · Hard {int(e.get('hard') or 0)} · "
             f"Good {int(e.get('good') or 0)} · Easy {int(e.get('easy') or 0)} · "
             f"New {int(e.get('new') or 0)}{per_card}"
         )
 
-    def _clear_log_from_ui(self) -> None:
+    def _collect_log_target_nids(self) -> tuple[list[int], str]:
+        targets = self._log_target_entries()
+        nids: list[int] = []
+        seen: set[int] = set()
+        for _dk, e in targets:
+            for raw_n in e.get("note_ids") or []:
+                v = int(raw_n)
+                if v not in seen:
+                    seen.add(v)
+                    nids.append(v)
+        today_key = _study_day_key()
+        if len(targets) == 1:
+            dk, e = targets[0]
+            lbl = f"{history.format_day_label(dk, today_key)} #{int(e.get('num') or 1)}"
+        elif not self.log_all_days_btn.isChecked():
+            dk = self.log_date_edit.date().toString("yyyy-MM-dd")
+            lbl = f"{history.format_day_label(dk, today_key)} ({len(targets)} sessions)"
+        else:
+            lbl = f"{len(targets)} sessions"
+        return nids, lbl
+
+    def _generate_quizzes_from_log(self) -> None:
+        nids, lbl = self._collect_log_target_nids()
+        if not nids:
+            tooltip("No flashcards recorded for these session(s).", period=2400)
+            return
         ans = QMessageBox.question(
             self,
-            "Clear today's session log",
-            "Remove all completed sessions from today's log? Your current session progress is kept.",
+            "Generate & review quizzes",
+            f"Generate / open Qbank quizzes for {lbl} ({len(nids)} unique flashcard(s))?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
-        pomo.clear_today_log()
+        dlg = QuizReviewDialog.from_note_ids(
+            nids, title_label=lbl, parent=self, on_change=self._refresh_log_tab
+        )
+        _register_review_dialog(dlg)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _open_bank_from_log(self) -> None:
+        nids, lbl = self._collect_log_target_nids()
+        if not nids:
+            tooltip("No flashcards recorded for these session(s).", period=2400)
+            return
+        QuizBankDialog(self, note_ids_filter=set(nids), filter_label=lbl).exec()
         self._refresh_log_tab()
 
     def _reset_cycle_from_ui(self) -> None:
         ans = QMessageBox.question(
             self,
             "Reset cycle",
-            "Reset completed sessions in the current cycle back to 0 and restart this phase? Today's logged sessions remain saved.",
+            "Reset completed sessions in the current cycle back to 0 and restart this phase? Logged session history remains saved.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ans != QMessageBox.StandardButton.Yes:

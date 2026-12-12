@@ -21,6 +21,7 @@ def _load_module(name: str):
 
 quiz = _load_module("quiz")
 stats = _load_module("stats")
+history = _load_module("history")
 
 
 class DummyNote:
@@ -621,6 +622,53 @@ class TestQuizModule(unittest.TestCase):
         self.assertEqual(groups[0][1], [x for x in pool_450 if x % 2 == 0])
         self.assertEqual(groups[1][0]["id"], "qp_all")
         self.assertEqual(groups[1][1], [x for x in pool_450 if x % 2 == 1])
+
+    def test_history_store_rollover_rebucketing_migration_and_labels(self):
+        from datetime import datetime
+
+        # Rollover hour tests: 2026-12-12 01:30 AM local
+        ts_0130 = datetime(2026, 12, 12, 1, 30, 0).timestamp()
+        self.assertEqual(history.study_day_for_ts(ts_0130, rollover_hour=4), "2026-12-11")
+        self.assertEqual(history.study_day_for_ts(ts_0130, rollover_hour=0), "2026-12-12")
+
+        self.assertEqual(history.format_day_label("2026-12-12", "2026-12-12"), "Today")
+        self.assertEqual(history.format_day_label("2026-12-11", "2026-12-12"), "Yesterday")
+        self.assertEqual(history.format_day_label("2026-12-10", "2026-12-12"), "10 Dec")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hpath = str(Path(tmp) / "history.json")
+            st = history.HistoryStore(hpath)
+            ts_dec10 = datetime(2026, 12, 10, 15, 0, 0).timestamp()
+            st.add_session({"started_ts": ts_dec10 - 600, "ended_ts": ts_dec10, "cards": 12, "note_ids": [1, 2]})
+            st.add_session({"started_ts": ts_0130 - 600, "ended_ts": ts_0130, "cards": 10, "note_ids": [3, 4]})
+            st.add_break({"started_ts": ts_dec10, "ended_ts": ts_dec10 + 180, "actual_sec": 180, "target_sec": 180})
+
+            # Rollover 4 -> Dec 10 + Dec 11
+            by_day_4 = st.sessions_by_day(rollover_hour=4)
+            self.assertEqual(list(by_day_4.keys()), ["2026-12-10", "2026-12-11"])
+            self.assertEqual(by_day_4["2026-12-10"][0]["num"], 1)
+            self.assertEqual(by_day_4["2026-12-11"][0]["note_ids"], [3, 4])
+
+            # Changing Anki rollover hour to 0 dynamically moves 01:30 AM session to Dec 12!
+            by_day_0 = st.sessions_by_day(rollover_hour=0)
+            self.assertEqual(list(by_day_0.keys()), ["2026-12-10", "2026-12-12"])
+
+            # Reload persistence + pop_last_session + migrate_legacy_day deduplication
+            st2 = history.HistoryStore(hpath)
+            self.assertEqual(len(st2.sessions), 2)
+            st2.migrate_legacy_day(
+                "2026-12-10",
+                [
+                    {"ended_at": "15:00", "cards": 12, "note_ids": [1, 2]},  # duplicate -> skipped
+                    {"ended_at": "17:00", "cards": 8, "note_ids": [5]},      # new -> migrated
+                ],
+                [],
+                rollover_hour=4,
+            )
+            self.assertEqual(len(st2.sessions_by_day(4)["2026-12-10"]), 2)
+            popped = st2.pop_last_session()
+            assert popped is not None
+            self.assertEqual(popped["note_ids"], [3, 4])
 
 
 if __name__ == "__main__":

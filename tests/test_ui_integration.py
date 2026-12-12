@@ -331,13 +331,17 @@ def main() -> int:
     }
 
     state_file = ADDON_DIR / "user_files" / "session_state.json"
+    history_file = ADDON_DIR / "user_files" / "history.json"
     bank_file = ADDON_DIR / "user_files" / "quiz_bank.json"
     state_backup = state_file.read_bytes() if state_file.exists() else None
+    history_backup = history_file.read_bytes() if history_file.exists() else None
     bank_backup = bank_file.read_bytes() if bank_file.exists() else None
 
     try:
         if state_file.exists():
             state_file.unlink()
+        if history_file.exists():
+            history_file.unlink()
         if bank_file.exists():
             bank_file.unlink()
 
@@ -543,11 +547,31 @@ def main() -> int:
             pomo.toggle_break_screen()
             assert pomo.break_screen_hidden is False
 
-            # Simulate user pressing D to enter deckBrowser -> auto-hides break screen
+            # Simulate user pressing D to enter deckBrowser: hides visually on DeckBrowser WITHOUT losing break_screen_hidden state
             mw.state = "deckBrowser"
             mod.on_state_change("deckBrowser", "review")
+            assert pomo.break_screen_hidden is False, "Pressing D must preserve open state"
+            assert pomo.is_break_covered() is False, "Break cover must hide while on deckBrowser"
+            assert pomo.payload()["break_screen"] is False
+
+            # Returning to overview/review restores full break screen if it was open
+            mw.state = "review"
+            assert pomo.is_break_covered() is True
+            assert pomo.payload()["break_screen"] is True
+
+            # Manually minimize -> D to deckBrowser -> back to review stays minimized!
+            pomo.toggle_break_screen()
             assert pomo.break_screen_hidden is True
-            # Verify Overview/DeckBrowser webviews receive overlay HTML via hook
+            mw.state = "deckBrowser"
+            mod.on_state_change("deckBrowser", "review")
+            mw.state = "overview"
+            mod.on_state_change("overview", "deckBrowser")
+            assert pomo.break_screen_hidden is True
+            assert pomo.is_break_covered() is False
+
+            # Restore open break screen and verify Overview/DeckBrowser webviews receive overlay HTML via hook
+            pomo.toggle_break_screen()
+            assert pomo.break_screen_hidden is False
             wc_ov = types.SimpleNamespace(head="", body="")
             mod.on_webview_will_set_content(wc_ov, mw.overview)
             assert "sp-break" in wc_ov.body
@@ -557,7 +581,6 @@ def main() -> int:
 
             # Back to review, simulate background elapsed time & record break on skip
             mw.state = "review"
-            pomo.toggle_break_screen()
             pomo.break_started_wall -= 200
             pomo.break_quiz_sec = 40.0
             pomo.skip()
@@ -743,9 +766,19 @@ def main() -> int:
         pomo_html = (ADDON_DIR / "web" / "pomo.html").read_text(encoding="utf-8")
         pomo_css = (ADDON_DIR / "web" / "pomo.css").read_text(encoding="utf-8")
         pomo_js = (ADDON_DIR / "web" / "pomo.js").read_text(encoding="utf-8")
-        for needle in ("sp-q-regen-modal", "sp-q-regen-chip", "sp-q-regen-comment", "quizdelregenopen", "quizdelregensubmit"):
+        for needle in (
+            "sp-q-regen-modal",
+            "sp-q-regen-chip",
+            "sp-q-regen-comment",
+            "quizdelregenopen",
+            "quizdelregensubmit",
+            "sp-day-nav",
+            "dayprev",
+            "daytoday",
+            "daynext",
+        ):
             assert needle in pomo_html, f"Missing {needle} in pomo.html"
-        for needle in ("#sp-q-regen-modal", ".sp-q-regen-card", ".sp-q-regen-chip.sp-on", "sp-quiz-in"):
+        for needle in ("#sp-q-regen-modal", ".sp-q-regen-card", ".sp-q-regen-chip.sp-on", "sp-quiz-in", "#sp-day-nav", ".sp-day-btn"):
             assert needle in pomo_css, f"Missing {needle} in pomo.css"
         for needle in (
             "quizdelregen:",
@@ -755,8 +788,74 @@ def main() -> int:
             "document.documentElement.appendChild(root)",
             "lastChartsSig",
             "lastRenderedQuizKey",
+            "lastViewedDay",
+            "viewed_day_label",
         ):
             assert needle in pomo_js, f"Missing {needle} in pomo.js"
+
+        # Verify Log tab controls: All days + QDateEdit calendar + Today + Generate/Open Bank (and NO Clear button)
+        dlg.tabs.setCurrentIndex(mod.LOG_TAB_INDEX)
+        dlg._refresh_log_tab()
+        app.processEvents()
+        assert not hasattr(dlg, "log_clear_btn"), "Clear today's log button must be removed"
+        assert hasattr(dlg, "log_all_days_btn") and dlg.log_all_days_btn.isChecked()
+        assert hasattr(dlg, "log_date_edit")
+        assert dlg.log_table.columnCount() == 8
+        assert dlg.breaks_table.columnCount() == 7
+
+        # Seed a past-day session & break in HistoryStore and verify break-screen day navigation + all-day default pool
+        from datetime import datetime, timedelta
+        past_dt = datetime.strptime(mod._study_day_key(), "%Y-%m-%d") - timedelta(days=2)
+        past_ts = past_dt.replace(hour=15, minute=0, second=0, microsecond=0).timestamp()
+        pomo.history_store.add_session({
+            "started_ts": past_ts - 600,
+            "ended_ts": past_ts,
+            "started_at": "14:50",
+            "ended_at": "15:00",
+            "duration_sec": 600,
+            "mode": "cards",
+            "cards": 12,
+            "target": 12,
+            "retention": 92,
+            "per_card": 5,
+            "again": 1, "hard": 0, "good": 11, "easy": 0, "new": 0,
+            "note_ids": [401, 402],
+            "break_kind": "short",
+        })
+        dlg._refresh_log_tab()
+        app.processEvents()
+        assert dlg.log_table.rowCount() >= 4, "All days log must include historical sessions too"
+        # Filter to Today via Today button -> hides 2-day-old session
+        dlg._on_log_today()
+        app.processEvents()
+        assert dlg.log_all_days_btn.isChecked() is False
+        today_rows = dlg.log_table.rowCount()
+        dlg._on_log_all_days()
+        app.processEvents()
+        assert dlg.log_table.rowCount() > today_rows
+
+        pomo.mode = mod.SHORT
+        pomo.break_screen_hidden = False
+        pl_today = pomo.payload()
+        assert pl_today["can_prev_day"] is True
+        assert pl_today["can_next_day"] is False
+        assert pl_today["viewed_is_today"] is True
+        assert pl_today["viewed_day_label"] == "Today"
+        # Default pool when session_nums=None includes ALL sessions of Today
+        all_today_nids = pomo._collect_quiz_note_ids(None)
+        for expected_nid in (101, 102, 103, 104):
+            assert expected_nid in all_today_nids, f"Default Today pool should contain all sessions (missing {expected_nid})"
+
+        # Jump to previous day via JS command -> views 2 days ago, default pool has [401, 402]
+        mod.on_js_message(None, "steadypomo:dayprev", None)
+        app.processEvents()
+        pl_past = pomo.payload()
+        assert pl_past["viewed_is_today"] is False
+        assert pl_past["can_next_day"] is True
+        assert pomo._collect_quiz_note_ids(None) == [401, 402]
+        mod.on_js_message(None, "steadypomo:daytoday", None)
+        app.processEvents()
+        assert pomo.payload()["viewed_is_today"] is True
 
         # Verify InfoDialog version, link, and zero layout issues
         info_dlg = mod.InfoDialog(mw)
@@ -959,6 +1058,30 @@ def main() -> int:
         app.processEvents()
         all_issues.extend(check_widget_layout("quiz_bank_dialog", bank_dlg))
         assert bank_dlg.table.rowCount() >= 1
+        assert not hasattr(bank_dlg, "reset_flt_btn"), "Reset filtered button must be removed"
+        assert not hasattr(bank_dlg, "clear_flt_btn"), "Clear filtered button must be removed"
+        assert hasattr(bank_dlg, "review_sel_btn")
+
+        # Verify pre-filtered QuizBankDialog works
+        filtered_bank_dlg = mod.QuizBankDialog(mw, note_ids_filter={300}, filter_label="Session #1")
+        assert filtered_bank_dlg.ext_filter_bar.isVisibleTo(filtered_bank_dlg)
+        assert filtered_bank_dlg.table.rowCount() >= 1
+        filtered_bank_dlg.close()
+
+        # Verify QuizReviewDialog bulk review (shuffled, updates QuizBank directly)
+        rev_items = pomo.quiz_bank.all_items()[:2]
+        rev_changes = [0]
+        rev_dlg = mod.QuizReviewDialog.from_selected_quizzes(
+            rev_items, parent=bank_dlg, on_change=lambda: rev_changes.__setitem__(0, rev_changes[0] + 1)
+        )
+        rev_dlg.show()
+        app.processEvents()
+        cur_rev = rev_dlg.state_payload()["current"]
+        assert cur_rev is not None
+        rev_dlg.answer_quiz(cur_rev["id"], cur_rev["correct_index"])
+        assert pomo.quiz_bank.get(cur_rev["id"])["status"] == "correct"
+        assert rev_changes[0] >= 1
+        rev_dlg.close()
 
         edit_dlg = mod.QuizEditDialog(pomo.quiz_bank.all_items()[0], bank_dlg)
         edit_dlg.show()
@@ -986,6 +1109,12 @@ def main() -> int:
         else:
             state_file.parent.mkdir(parents=True, exist_ok=True)
             state_file.write_bytes(state_backup)
+        if history_backup is None:
+            if history_file.exists():
+                history_file.unlink()
+        else:
+            history_file.parent.mkdir(parents=True, exist_ok=True)
+            history_file.write_bytes(history_backup)
         if bank_backup is None:
             if bank_file.exists():
                 bank_file.unlink()

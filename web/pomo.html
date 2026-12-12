@@ -95,10 +95,23 @@
             </div>
             <div id="sp-st-pager-box">
               <div class="sp-chart-head">
-                <div id="sp-chart-pager" class="sp-seg" data-page="0" role="tablist">
-                  <div class="sp-seg-thumb"></div>
-                  <span class="sp-seg-btn" role="tab" data-local="chartpage" data-page="0">Sessions</span>
-                  <span class="sp-seg-btn" role="tab" data-local="chartpage" data-page="1">Timing</span>
+                <div class="sp-chart-controls">
+                  <div id="sp-chart-pager" class="sp-seg" data-page="0" role="tablist">
+                    <div class="sp-seg-thumb"></div>
+                    <span class="sp-seg-btn" role="tab" data-local="chartpage" data-page="0">Sessions</span>
+                    <span class="sp-seg-btn" role="tab" data-local="chartpage" data-page="1">Timing</span>
+                  </div>
+                  <div id="sp-day-nav">
+                    <span class="sp-day-btn" role="button" id="sp-day-prev" data-cmd="dayprev" title="Previous study day">
+                      <svg viewBox="0 0 16 16"><path d="M9.8 3.8L5.6 8l4.2 4.2"/></svg>
+                    </span>
+                    <span class="sp-day-btn" role="button" id="sp-day-today" data-cmd="daytoday" title="Jump to Today">
+                      <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="3.4"/></svg>
+                    </span>
+                    <span class="sp-day-btn" role="button" id="sp-day-next" data-cmd="daynext" title="Next study day">
+                      <svg viewBox="0 0 16 16"><path d="M6.2 3.8L10.4 8l-4.2 4.2"/></svg>
+                    </span>
+                  </div>
                 </div>
                 <span id="sp-chart-hover"></span>
               </div>
