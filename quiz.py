@@ -11,8 +11,10 @@ import math
 import os
 import random
 import re
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from typing import Callable, Iterable
@@ -503,9 +505,202 @@ def verify_and_repair_note_ids(
 # --------------------------------------------------------------------------- HTTP LLM client
 
 
+_LLM_CALL_LOCK = threading.Lock()
+_ON_LLM_CALL: Callable[[dict], str | None] | None = None
+_ON_LLM_CALL_UPDATE: Callable[[str, dict], None] | None = None
+
+
+def set_llm_call_logger(
+    on_call: Callable[[dict], str | None] | None,
+    on_update: Callable[[str, dict], None] | None = None,
+) -> None:
+    """Registers callbacks to record real LLM API call usage and async cost updates."""
+    global _ON_LLM_CALL, _ON_LLM_CALL_UPDATE
+    with _LLM_CALL_LOCK:
+        _ON_LLM_CALL = on_call
+        _ON_LLM_CALL_UPDATE = on_update
+
+
+def _emit_llm_call(record: dict) -> str | None:
+    with _LLM_CALL_LOCK:
+        cb = _ON_LLM_CALL
+    if cb is None:
+        return None
+    try:
+        return cb(record)
+    except Exception:
+        return None
+
+
+def _emit_llm_call_update(call_id: str, updates: dict) -> None:
+    if not call_id:
+        return
+    with _LLM_CALL_LOCK:
+        cb = _ON_LLM_CALL_UPDATE
+    if cb is None:
+        return
+    try:
+        cb(call_id, updates)
+    except Exception:
+        pass
+
+
 def _is_anthropic_url(base_url: str, preset: str = "") -> bool:
     u = (base_url or "").lower()
     return preset == "anthropic" or "api.anthropic.com" in u
+
+
+def _is_openrouter_url(base_url: str, preset: str = "") -> bool:
+    u = (base_url or "").lower()
+    return preset == "openrouter" or "openrouter.ai" in u
+
+
+def _is_ollama_url(base_url: str, preset: str = "") -> bool:
+    u = (base_url or "").lower()
+    return preset == "ollama" or "localhost:11434" in u or "127.0.0.1:11434" in u
+
+
+def _infer_provider_label(base_url: str, preset: str = "") -> str:
+    if _is_openrouter_url(base_url, preset):
+        return "openrouter"
+    if _is_anthropic_url(base_url, preset):
+        return "anthropic"
+    if _is_ollama_url(base_url, preset):
+        return "ollama"
+    u = (base_url or "").lower()
+    if preset == "openai" or "api.openai.com" in u:
+        return "openai"
+    if preset == "gemini" or "generativelanguage.googleapis.com" in u:
+        return "gemini"
+    return (preset or "custom").strip() or "custom"
+
+
+def _opt_int_val(v) -> int | None:
+    if v is None or v == "":
+        return None
+    try:
+        return max(0, int(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def _opt_float_val(v) -> float | None:
+    if v is None or v == "":
+        return None
+    try:
+        f = float(v)
+        return f if f >= 0.0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_openrouter_generation_cost(
+    base_url: str, api_key: str, generation_id: str, timeout: int = 12
+) -> dict | None:
+    """Queries OpenRouter /generation?id=... to obtain exact settled cost & native tokens."""
+    gid = str(generation_id or "").strip()
+    key = (api_key or "").strip()
+    if not gid or not key:
+        return None
+    base = (base_url or "").strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")]
+    if not base:
+        base = "https://openrouter.ai/api/v1"
+    url = f"{base}/generation?id={urllib.parse.quote(gid, safe='')}"
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {key}",
+    }
+    resp = _http_json(url, headers, None, timeout=timeout)
+    data = resp.get("data") if isinstance(resp, dict) else None
+    if not isinstance(data, dict):
+        return None
+    out: dict = {}
+    tc = _opt_float_val(data.get("total_cost"))
+    if tc is not None:
+        out["cost_usd"] = tc
+        out["cost_source"] = "openrouter"
+    pt = _opt_int_val(data.get("native_tokens_prompt"))
+    ct = _opt_int_val(data.get("native_tokens_completion"))
+    rt = _opt_int_val(data.get("native_tokens_reasoning"))
+    ccht = _opt_int_val(data.get("native_tokens_cached"))
+    if pt is not None:
+        out["prompt_tokens"] = pt
+    if ct is not None:
+        out["completion_tokens"] = ct
+    if pt is not None and ct is not None:
+        out["total_tokens"] = pt + ct
+    if rt is not None:
+        out["reasoning_tokens"] = rt
+    if ccht is not None:
+        out["cached_tokens"] = ccht
+    prov_name = str(data.get("provider_name") or "").strip()
+    if prov_name:
+        out["provider"] = f"openrouter ({prov_name})"
+    return out or None
+
+
+def _extract_llm_telemetry(
+    resp: dict,
+    *,
+    is_anthropic: bool,
+    base_url: str,
+    preset: str,
+    model: str,
+) -> dict:
+    usage = resp.get("usage") if isinstance(resp, dict) else None
+    usage = usage if isinstance(usage, dict) else {}
+    gen_id = str(resp.get("id") or "").strip() if isinstance(resp, dict) else ""
+    resp_model = str(resp.get("model") or model).strip() if isinstance(resp, dict) else model
+
+    if is_anthropic:
+        pt = _opt_int_val(usage.get("input_tokens"))
+        ct = _opt_int_val(usage.get("output_tokens"))
+        cached = _opt_int_val(usage.get("cache_read_input_tokens"))
+        tot = (pt or 0) + (ct or 0) if (pt is not None or ct is not None) else None
+        rt = None
+    else:
+        pt = _opt_int_val(usage.get("prompt_tokens") if "prompt_tokens" in usage else usage.get("input_tokens"))
+        ct = _opt_int_val(usage.get("completion_tokens") if "completion_tokens" in usage else usage.get("output_tokens"))
+        tot = _opt_int_val(usage.get("total_tokens"))
+        if tot is None and (pt is not None or ct is not None):
+            tot = int(pt or 0) + int(ct or 0)
+        p_det = usage.get("prompt_tokens_details")
+        c_det = usage.get("completion_tokens_details")
+        cached = _opt_int_val(p_det.get("cached_tokens")) if isinstance(p_det, dict) else None
+        if cached is None:
+            cached = _opt_int_val(usage.get("cache_read_input_tokens"))
+        rt = _opt_int_val(c_det.get("reasoning_tokens")) if isinstance(c_det, dict) else None
+
+    cost_usd = _opt_float_val(usage.get("cost"))
+    if cost_usd is None and isinstance(usage.get("cost_details"), dict):
+        cost_usd = _opt_float_val(usage["cost_details"].get("upstream_inference_cost"))
+
+    prov_lbl = _infer_provider_label(base_url, preset)
+    if _is_openrouter_url(base_url, preset):
+        up_prov = str(resp.get("provider") or "").strip() if isinstance(resp, dict) else ""
+        if up_prov:
+            prov_lbl = f"openrouter ({up_prov})"
+        cost_source = "openrouter" if cost_usd is not None else "unavailable"
+    elif _is_ollama_url(base_url, preset):
+        cost_usd = 0.0
+        cost_source = "local"
+    else:
+        cost_source = "provider" if cost_usd is not None else "unavailable"
+
+    return {
+        "provider": prov_lbl,
+        "model": resp_model,
+        "prompt_tokens": pt,
+        "completion_tokens": ct,
+        "total_tokens": tot,
+        "cached_tokens": cached,
+        "reasoning_tokens": rt,
+        "cost_usd": cost_usd,
+        "cost_source": cost_source,
+        "generation_id": gen_id,
+    }
 
 
 def _http_json(url: str, headers: dict, payload: dict | None = None, timeout: int = 90) -> dict:
@@ -541,6 +736,7 @@ def call_llm(
     preset: str = "",
     structured_output: bool = False,
     timeout: int = 90,
+    call_type: str = "generate",
 ) -> str:
     """Calls an OpenAI-compatible or Anthropic chat endpoint and returns the assistant text."""
     base = (base_url or "").strip().rstrip("/")
@@ -549,64 +745,121 @@ def call_llm(
     if not (model or "").strip():
         raise RuntimeError("Model name is empty. Configure a model in Settings → Quiz.")
 
-    if _is_anthropic_url(base, preset):
-        endpoint = base if base.endswith("/messages") else f"{base}/messages"
-        headers = {
-            "Content-Type": "application/json",
-            "x-api-key": (api_key or "").strip(),
-            "anthropic-version": "2023-06-01",
-        }
-        payload = {
-            "model": model.strip(),
-            "max_tokens": 4096,
-            "system": [
-                {
-                    "type": "text",
-                    "text": system_prompt,
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ],
-            "messages": [{"role": "user", "content": user_prompt}],
-        }
-        resp = _http_json(endpoint, headers, payload, timeout=timeout)
-        blocks = resp.get("content") or []
-        parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
-        return "\n".join(parts).strip()
-
-    endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
-    headers = {"Content-Type": "application/json"}
+    t0 = time.monotonic()
+    now_ts = time.time()
+    is_anth = _is_anthropic_url(base, preset)
+    is_or = _is_openrouter_url(base, preset)
     key = (api_key or "").strip()
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
-    if "openrouter.ai" in base.lower():
-        headers["HTTP-Referer"] = "https://github.com/atturk/anki-SteadyPomodoro"
-        headers["X-Title"] = "Steady Pomodoro for Anki"
 
-    payload_oa: dict = {
-        "model": model.strip(),
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.4,
-    }
-    if structured_output:
-        payload_oa["response_format"] = {
-            "type": "json_schema",
-            "json_schema": QUIZ_JSON_SCHEMA,
-        }
+    try:
+        if is_anth:
+            endpoint = base if base.endswith("/messages") else f"{base}/messages"
+            headers = {
+                "Content-Type": "application/json",
+                "x-api-key": key,
+                "anthropic-version": "2023-06-01",
+            }
+            payload = {
+                "model": model.strip(),
+                "max_tokens": 4096,
+                "system": [
+                    {
+                        "type": "text",
+                        "text": system_prompt,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+                "messages": [{"role": "user", "content": user_prompt}],
+            }
+            resp = _http_json(endpoint, headers, payload, timeout=timeout)
+            blocks = resp.get("content") or []
+            parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+            text_out = "\n".join(parts).strip()
+        else:
+            endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
+            if is_or:
+                headers["HTTP-Referer"] = "https://github.com/atturk/anki-SteadyPomodoro"
+                headers["X-Title"] = "Steady Pomodoro for Anki"
 
-    resp = _http_json(endpoint, headers, payload_oa, timeout=timeout)
-    choices = resp.get("choices") or []
-    if not choices:
-        raise RuntimeError("Model returned no choices.")
-    msg = choices[0].get("message") or {}
-    content = msg.get("content")
-    if isinstance(content, list):
-        content = "\n".join(
-            p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+            payload_oa: dict = {
+                "model": model.strip(),
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.4,
+            }
+            if is_or:
+                payload_oa["usage"] = {"include": True}
+            if structured_output:
+                payload_oa["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": QUIZ_JSON_SCHEMA,
+                }
+
+            resp = _http_json(endpoint, headers, payload_oa, timeout=timeout)
+            choices = resp.get("choices") or []
+            if not choices:
+                raise RuntimeError("Model returned no choices.")
+            msg = choices[0].get("message") or {}
+            content = msg.get("content")
+            if isinstance(content, list):
+                content = "\n".join(
+                    p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+                )
+            text_out = str(content or "").strip()
+    except Exception as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        _emit_llm_call(
+            {
+                "ts": now_ts,
+                "call_type": call_type,
+                "provider": _infer_provider_label(base, preset),
+                "model": model.strip(),
+                "elapsed_ms": elapsed_ms,
+                "status": "error",
+                "error": str(exc)[:300],
+                "cost_usd": 0.0 if _is_ollama_url(base, preset) else None,
+                "cost_source": "local" if _is_ollama_url(base, preset) else "unavailable",
+            }
         )
-    return str(content or "").strip()
+        raise
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    tele = _extract_llm_telemetry(
+        resp if isinstance(resp, dict) else {},
+        is_anthropic=is_anth,
+        base_url=base,
+        preset=preset,
+        model=model.strip(),
+    )
+    record = {
+        "ts": now_ts,
+        "call_type": call_type,
+        "elapsed_ms": elapsed_ms,
+        "status": "ok",
+        "error": "",
+        **tele,
+    }
+    call_id = _emit_llm_call(record)
+    if call_id and is_or and tele.get("generation_id") and (tele.get("cost_usd") is None):
+        gid = str(tele["generation_id"])
+
+        def _settle_openrouter_cost() -> None:
+            time.sleep(1.2)
+            try:
+                upd = fetch_openrouter_generation_cost(base, key, gid)
+                if upd:
+                    _emit_llm_call_update(call_id, upd)
+            except Exception:
+                pass
+
+        threading.Thread(target=_settle_openrouter_cost, daemon=True).start()
+
+    return text_out
 
 
 def fetch_models(base_url: str, api_key: str, preset: str = "", timeout: int = 20) -> list[str]:
@@ -658,6 +911,7 @@ def test_connection(base_url: str, api_key: str, model: str, preset: str = "") -
         preset=preset,
         structured_output=False,
         timeout=25,
+        call_type="test",
     )
     return reply[:80] or "OK"
 
@@ -685,6 +939,7 @@ def critique_and_revise_quizzes(
         user_prompt=user_msg,
         preset=preset,
         structured_output=structured_output,
+        call_type="critique",
     )
     revised = parse_quizzes_response(raw, shuffle=False)
 
@@ -698,6 +953,7 @@ def critique_and_revise_quizzes(
             preset=preset,
             structured_output=False,
             timeout=60,
+            call_type="repair",
         )
 
     verified, _repaired = verify_and_repair_note_ids(revised, notes, repair_caller=_repair)
@@ -732,6 +988,7 @@ def generate_quizzes_for_notes(
         user_prompt=user_prompt,
         preset=preset,
         structured_output=structured_output,
+        call_type="generate",
     )
     quizzes = parse_quizzes_response(raw, shuffle=False)
 
@@ -745,6 +1002,7 @@ def generate_quizzes_for_notes(
             preset=preset,
             structured_output=False,
             timeout=60,
+            call_type="repair",
         )
 
     verified, _repaired = verify_and_repair_note_ids(quizzes, notes, repair_caller=_repair)
@@ -797,6 +1055,7 @@ def regenerate_single_quiz(
         user_prompt=user_prompt,
         preset=preset,
         structured_output=structured_output,
+        call_type="regenerate",
     )
     parsed = parse_quizzes_response(raw, shuffle=False)
     single = [parsed[0]]
@@ -811,6 +1070,7 @@ def regenerate_single_quiz(
             preset=preset,
             structured_output=False,
             timeout=60,
+            call_type="repair",
         )
 
     verified, _repaired = verify_and_repair_note_ids(single, notes, repair_caller=_repair)
@@ -1125,8 +1385,9 @@ class QuizBank:
         self, pool_nids: list[int], force_new: bool = False
     ) -> tuple[list[dict], list[int], int, int]:
         """
-        Option A smart recycling planner:
+        Smart recycling planner:
         Returns (recycled_quizzes, uncovered_note_ids_to_generate, need_min, need_max).
+        Every note not yet covered by an unanswered quiz is always queued for generation.
         """
         unique_pool = list(dict.fromkeys(int(n) for n in pool_nids))
         n_total = len(unique_pool)
@@ -1138,22 +1399,17 @@ class QuizBank:
         if force_new:
             return [], unique_pool, min_total, max_total
 
-        recycled = self.find_recyclable(set(unique_pool))[:max_total]
+        recycled = self.find_recyclable(set(unique_pool))
         covered: set[int] = set()
         for q in recycled:
             covered.update(q.get("note_ids") or [])
         uncovered = [nid for nid in unique_pool if nid not in covered]
 
-        if len(recycled) >= min_total or not uncovered:
+        if not uncovered:
             return recycled, [], 0, 0
 
-        need_min = max(1, min_total - len(recycled))
-        need_max = max(need_min, max_total - len(recycled))
-        if need_min > len(uncovered):
-            need_min = max(1, math.ceil(len(uncovered) / 2))
-            need_max = len(uncovered)
-        else:
-            need_max = min(need_max, len(uncovered))
+        need_min = max(1, math.ceil(len(uncovered) / 2))
+        need_max = len(uncovered)
         return recycled, uncovered, need_min, need_max
 
     def mark_answered(self, quiz_id: str, is_correct: bool) -> dict | None:

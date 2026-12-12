@@ -249,11 +249,29 @@ class TestQuizModule(unittest.TestCase):
             self.assertEqual(len(saved), 2)
             q1_id, q2_id = saved[0]["id"], saved[1]["id"]
 
-            # Pool [10, 30, 40, 50] -> min_total = 2, q1 recycles & covers note 10, uncovered = [30, 40, 50]
+            # Pool [10, 30, 40, 50] -> q1 recycles & covers note 10, uncovered = [30, 40, 50]
             rec, uncov, lo, hi = bank.plan_quiz_session([10, 30, 40, 50], force_new=False)
             self.assertEqual([q["id"] for q in rec], [q1_id])
             self.assertEqual(uncov, [30, 40, 50])
-            self.assertEqual((lo, hi), (1, 3))
+            self.assertEqual((lo, hi), (2, 3))
+
+            # Even when recycled >= ceil(N/2), uncovered notes are STILL returned for generation (v0.4.1)
+            many_pool = list(range(100, 136))  # 36 notes; cover first 24 with 19 quizzes, leave 12 uncovered
+            extra_bank = quiz.QuizBank(str(Path(tmp) / "bank_36.json"))
+            extra_bank.add_items([
+                {
+                    "question": f"Ready Q{i}",
+                    "options": ["A", "B", "C", "D", "E"],
+                    "correct_index": 0,
+                    "explanation": "Exp",
+                    "note_ids": [100 + i] + ([119 + (i % 5)] if i < 5 else []),
+                }
+                for i in range(19)
+            ])
+            r36, u36, l36, h36 = extra_bank.plan_quiz_session(many_pool, force_new=False)
+            self.assertEqual(len(r36), 19)
+            self.assertEqual(u36, list(range(124, 136)))
+            self.assertEqual((l36, h36), (6, 12))
 
             # Pool [10, 20] -> both recycled -> zero uncovered generation needed!
             rec2, uncov2, lo2, hi2 = bank.plan_quiz_session([10, 20], force_new=False)
@@ -669,6 +687,113 @@ class TestQuizModule(unittest.TestCase):
             popped = st2.pop_last_session()
             assert popped is not None
             self.assertEqual(popped["note_ids"], [3, 4])
+
+    def test_llm_call_logging_and_history_api_calls(self):
+        from datetime import datetime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hpath = str(Path(tmp) / "history.json")
+            st = history.HistoryStore(hpath)
+            recorded_ids = []
+
+            def _on_call(rec):
+                saved = st.add_api_call(rec)
+                recorded_ids.append(saved["id"])
+                return saved["id"]
+
+            def _on_upd(cid, upd):
+                st.update_api_call(cid, upd)
+
+            quiz.set_llm_call_logger(_on_call, _on_upd)
+            orig_http = quiz._http_json
+            seen_payloads = []
+            try:
+                # 1. OpenRouter inline cost + cached tokens
+                def fake_or(url, headers, payload=None, timeout=90):
+                    seen_payloads.append((url, payload))
+                    return {
+                        "id": "gen-or-123",
+                        "model": "google/gemini-2.5-flash",
+                        "provider": "Google AI Studio",
+                        "choices": [{"message": {"content": "OK"}}],
+                        "usage": {
+                            "prompt_tokens": 200,
+                            "completion_tokens": 50,
+                            "total_tokens": 250,
+                            "cost": 0.0042,
+                            "prompt_tokens_details": {"cached_tokens": 120},
+                        },
+                    }
+
+                quiz._http_json = fake_or
+                out = quiz.call_llm(
+                    base_url="https://openrouter.ai/api/v1",
+                    api_key="or-key",
+                    model="google/gemini-2.5-flash",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    preset="openrouter",
+                    call_type="generate",
+                )
+                self.assertEqual(out, "OK")
+                self.assertEqual(seen_payloads[-1][1].get("usage"), {"include": True})
+                or_call = st.api_calls[-1]
+                self.assertEqual(or_call["cost_usd"], 0.0042)
+                self.assertEqual(or_call["cost_source"], "openrouter")
+                self.assertEqual(or_call["cached_tokens"], 120)
+                self.assertEqual(or_call["provider"], "openrouter (Google AI Studio)")
+
+                # 2. Ollama local -> $0.00
+                quiz._http_json = lambda url, headers, payload=None, timeout=90: {
+                    "model": "llama3.2",
+                    "choices": [{"message": {"content": "OK"}}],
+                    "usage": {"prompt_tokens": 80, "completion_tokens": 20, "total_tokens": 100},
+                }
+                quiz.call_llm(
+                    base_url="http://localhost:11434/v1",
+                    api_key="",
+                    model="llama3.2",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    preset="ollama",
+                    call_type="test",
+                )
+                self.assertEqual(st.api_calls[-1]["cost_usd"], 0.0)
+                self.assertEqual(st.api_calls[-1]["cost_source"], "local")
+
+                # 3. Direct OpenAI -> real tokens, cost_usd None (no estimate)
+                quiz._http_json = lambda url, headers, payload=None, timeout=90: {
+                    "model": "gpt-4.1-mini",
+                    "choices": [{"message": {"content": "OK"}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130},
+                }
+                quiz.call_llm(
+                    base_url="https://api.openai.com/v1",
+                    api_key="oa-key",
+                    model="gpt-4.1-mini",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    preset="openai",
+                    call_type="critique",
+                )
+                self.assertIsNone(st.api_calls[-1]["cost_usd"])
+                self.assertEqual(st.api_calls[-1]["cost_source"], "unavailable")
+                self.assertEqual(st.api_calls[-1]["total_tokens"], 130)
+
+                # Update + reload persistence + day bucketing
+                ts_old = datetime(2026, 12, 10, 12, 0, 0).timestamp()
+                added_old = st.add_api_call({
+                    "ts": ts_old, "call_type": "generate", "provider": "openrouter",
+                    "model": "m", "prompt_tokens": 10, "completion_tokens": 5, "cost_usd": None,
+                })
+                self.assertTrue(st.update_api_call(added_old["id"], {"cost_usd": 0.0019, "cost_source": "openrouter"}))
+                st_reloaded = history.HistoryStore(hpath)
+                self.assertEqual(len(st_reloaded.api_calls), 4)
+                by_day = st_reloaded.api_calls_by_day(4)
+                self.assertEqual(by_day["2026-12-10"][0]["cost_usd"], 0.0019)
+            finally:
+                quiz._http_json = orig_http
+                quiz.set_llm_call_logger(None, None)
 
 
 if __name__ == "__main__":

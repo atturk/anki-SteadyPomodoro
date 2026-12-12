@@ -19,6 +19,7 @@
   var drag = null;
   var swallowClick = false;
   var selectedSessions = {};
+  var lastClickedSessionNum = null;
   var pendingDeleteQuizId = "";
   var regenModalQuizId = "";
   var lastChartsSig = "";
@@ -173,6 +174,7 @@
     }
     if (s.mode === "focus") {
       selectedSessions = {};
+      lastClickedSessionNum = null;
       pendingDeleteQuizId = "";
       lastChartsSig = "";
       lastRenderedQuizKey = "";
@@ -181,6 +183,7 @@
     } else if ((s.viewed_day || "") !== lastViewedDay) {
       lastViewedDay = s.viewed_day || "";
       selectedSessions = {};
+      lastClickedSessionNum = null;
       lastChartsSig = "";
     }
     var pr = s.prayer || {};
@@ -410,10 +413,9 @@
         if (!bTotal) continue;
         var bSet = {};
         for (var j = 0; j < bPool.length; j++) bSet[bPool[j]] = true;
-        var minTotal = Math.max(1, Math.ceil(bTotal / 2));
         var bReady = 0;
         var covered = {};
-        for (var bi = 0; bi < bank.length && bReady < bTotal; bi++) {
+        for (var bi = 0; bi < bank.length; bi++) {
           if (usedQuizIdx[bi]) continue;
           var nids = bank[bi];
           var matches = false;
@@ -431,7 +433,7 @@
           if (!covered[bPool[pi]]) uncovered++;
         }
         readyCount += bReady;
-        if (bReady < minTotal && uncovered > 0) genCount += uncovered;
+        if (uncovered > 0) genCount += uncovered;
       }
     }
 
@@ -712,16 +714,47 @@
           ev.preventDefault();
           ev.stopPropagation();
           var key = String(e.num);
-          if (ev.metaKey || ev.ctrlKey) {
+          if (ev.shiftKey) {
+            var anchorNum = lastClickedSessionNum;
+            var anchorIdx = -1;
+            var curIdx = -1;
+            for (var si = 0; si < items.length; si++) {
+              if (items[si].num === e.num) curIdx = si;
+              if (anchorNum !== null && items[si].num === anchorNum) anchorIdx = si;
+            }
+            if (anchorIdx === -1) {
+              var existingNums = getSelectedNums(items);
+              if (existingNums.length) {
+                for (var sj = 0; sj < items.length; sj++) {
+                  if (items[sj].num === existingNums[0]) { anchorIdx = sj; break; }
+                }
+              }
+            }
+            if (anchorIdx !== -1 && curIdx !== -1) {
+              var loIdx = Math.min(anchorIdx, curIdx);
+              var hiIdx = Math.max(anchorIdx, curIdx);
+              if (!(ev.metaKey || ev.ctrlKey)) selectedSessions = {};
+              for (var sk = loIdx; sk <= hiIdx; sk++) {
+                selectedSessions[String(items[sk].num)] = true;
+              }
+            } else {
+              if (!(ev.metaKey || ev.ctrlKey)) selectedSessions = {};
+              selectedSessions[key] = true;
+              lastClickedSessionNum = e.num;
+            }
+          } else if (ev.metaKey || ev.ctrlKey) {
             if (selectedSessions[key]) delete selectedSessions[key];
             else selectedSessions[key] = true;
+            lastClickedSessionNum = e.num;
           } else {
             var keys = Object.keys(selectedSessions);
             if (keys.length === 1 && selectedSessions[key]) {
               selectedSessions = {};
+              lastClickedSessionNum = null;
             } else {
               selectedSessions = {};
               selectedSessions[key] = true;
+              lastClickedSessionNum = e.num;
             }
           }
           refreshChartSelectionUI();

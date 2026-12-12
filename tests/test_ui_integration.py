@@ -789,22 +789,88 @@ def main() -> int:
             "lastChartsSig",
             "lastRenderedQuizKey",
             "lastViewedDay",
+            "lastClickedSessionNum",
+            "ev.shiftKey",
             "viewed_day_label",
         ):
             assert needle in pomo_js, f"Missing {needle} in pomo.js"
 
-        # Verify Log tab controls: All days + QDateEdit calendar + Today + Generate/Open Bank (and NO Clear button)
+        # Verify Log tab 3-page structure (Sessions | Breaks | Calls), NO Clear/Reset Cycle buttons, and no clipped buttons
+        from datetime import datetime, timedelta
         dlg.tabs.setCurrentIndex(mod.LOG_TAB_INDEX)
+        now_ts = datetime.strptime(mod._study_day_key(), "%Y-%m-%d").replace(hour=14, minute=0).timestamp()
+        pomo.history_store.add_api_call({
+            "ts": now_ts,
+            "call_type": "generate",
+            "provider": "openrouter (Google)",
+            "model": "google/gemini-2.5-flash",
+            "prompt_tokens": 2000,
+            "completion_tokens": 500,
+            "total_tokens": 2500,
+            "cached_tokens": 1000,
+            "cost_usd": 0.0042,
+            "cost_source": "openrouter",
+            "elapsed_ms": 1400,
+            "status": "ok",
+        })
         dlg._refresh_log_tab()
         app.processEvents()
         assert not hasattr(dlg, "log_clear_btn"), "Clear today's log button must be removed"
+        assert not hasattr(dlg, "log_reset_btn"), "Reset cycle button must be removed from Log tab"
         assert hasattr(dlg, "log_all_days_btn") and dlg.log_all_days_btn.isChecked()
         assert hasattr(dlg, "log_date_edit")
         assert dlg.log_table.columnCount() == 8
         assert dlg.breaks_table.columnCount() == 7
+        assert dlg.calls_table.columnCount() == 7
+        assert dlg.calls_table.rowCount() >= 1
+
+        def _assert_log_buttons_unclipped(page_label: str) -> None:
+            dlg_rect = dlg.rect()
+            for btn in dlg.findChildren(QtWidgets.QPushButton):
+                if not btn.isVisibleTo(dlg):
+                    continue
+                tl = btn.mapTo(dlg, QtCore.QPoint(0, 0))
+                br = QtCore.QRect(tl, btn.size())
+                assert dlg_rect.contains(br), f"[{page_label}] Button clipped outside dialog: {btn.text()!r} {br} not in {dlg_rect}"
+                sh = btn.sizeHint()
+                assert btn.width() >= sh.width(), f"[{page_label}] Button width truncated: {btn.text()!r} {btn.width()} < {sh.width()}"
+                assert btn.height() >= sh.height(), f"[{page_label}] Button height truncated: {btn.text()!r} {btn.height()} < {sh.height()}"
+
+        # Page 0: Sessions -> contextual KPIs + bottom action buttons visible
+        dlg.log_page_sessions_btn.click()
+        app.processEvents()
+        assert dlg.log_stack.currentIndex() == 0
+        assert dlg._kpi_cards[0][1].text() == "Sessions"
+        assert dlg._kpi_cards[3][1].text() == "Avg retention"
+        assert dlg.log_gen_quiz_btn.isVisibleTo(dlg)
+        assert dlg.log_open_bank_btn.isVisibleTo(dlg)
+        _assert_log_buttons_unclipped("log_sessions")
+
+        # Page 1: Breaks -> action buttons hidden, Breaks KPIs active
+        dlg.log_page_breaks_btn.click()
+        app.processEvents()
+        assert dlg.log_stack.currentIndex() == 1
+        assert dlg._kpi_cards[0][1].text() == "Breaks"
+        assert dlg._kpi_cards[1][1].text().startswith("On time")
+        assert not dlg.log_gen_quiz_btn.isVisibleTo(dlg)
+        assert not dlg.log_open_bank_btn.isVisibleTo(dlg)
+        _assert_log_buttons_unclipped("log_breaks")
+
+        # Page 2: Calls -> Calls KPIs active ($0.0042), real cost column rendered
+        dlg.log_page_calls_btn.click()
+        app.processEvents()
+        assert dlg.log_stack.currentIndex() == 2
+        assert dlg._kpi_cards[0][1].text() == "Calls"
+        assert dlg._kpi_cards[3][1].text() == "Total cost"
+        assert "$" in dlg._kpi_cards[3][0].text()
+        assert not dlg.log_gen_quiz_btn.isVisibleTo(dlg)
+        _assert_log_buttons_unclipped("log_calls")
+
+        # Return to Sessions page cleanly
+        dlg.log_page_sessions_btn.click()
+        app.processEvents()
 
         # Seed a past-day session & break in HistoryStore and verify break-screen day navigation + all-day default pool
-        from datetime import datetime, timedelta
         past_dt = datetime.strptime(mod._study_day_key(), "%Y-%m-%d") - timedelta(days=2)
         past_ts = past_dt.replace(hour=15, minute=0, second=0, microsecond=0).timestamp()
         pomo.history_store.add_session({

@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import weakref
 from datetime import datetime, timedelta
 
 from anki.hooks import wrap
@@ -22,6 +23,7 @@ from aqt import gui_hooks, mw
 from aqt.qt import (
     QAbstractItemView,
     QAction,
+    QButtonGroup,
     QCheckBox,
     QColor,
     QColorDialog,
@@ -53,6 +55,7 @@ from aqt.qt import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStackedWidget,
     Qt,
     QTableWidget,
     QTableWidgetItem,
@@ -2456,6 +2459,29 @@ def save_dragged_position(h: str, x: str, v: str, y: str) -> None:
 
 
 pomo = Pomodoro()
+_active_settings_dialogs: "weakref.WeakSet[SettingsDialog]" = weakref.WeakSet()
+
+
+def _refresh_open_log_tabs() -> None:
+    for dlg in list(_active_settings_dialogs):
+        try:
+            dlg._refresh_log_tab()
+        except Exception:
+            pass
+
+
+def _on_llm_call(record: dict) -> str:
+    saved = pomo.history_store.add_api_call(record)
+    _run_on_main(_refresh_open_log_tabs)
+    return str(saved.get("id") or "")
+
+
+def _on_llm_call_update(call_id: str, updates: dict) -> None:
+    if pomo.history_store.update_api_call(call_id, updates):
+        _run_on_main(_refresh_open_log_tabs)
+
+
+quiz.set_llm_call_logger(_on_llm_call, _on_llm_call_update)
 
 
 # --------------------------------------------------------------------------- prayer breaks
@@ -4592,6 +4618,7 @@ class QuizBankDialog(QDialog):
 class SettingsDialog(QDialog):
     def __init__(self, parent=None, initial_tab: int | None = None) -> None:
         super().__init__(parent or mw)
+        _active_settings_dialogs.add(self)
         self.setWindowTitle("Steady Pomodoro")
         self.setMinimumSize(680, 660)
         self.resize(710, 780)
@@ -4607,7 +4634,7 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(_scrollable_tab(self._sound_tab(c)), "Sound")
         self.tabs.addTab(_scrollable_tab(self._prayer_tab(c)), "Prayer times")
         self.tabs.addTab(_scrollable_tab(self._telegram_tab(c)), "Telegram")
-        self.tabs.addTab(_scrollable_tab(self._log_tab(c)), "Log")
+        self.tabs.addTab(self._log_tab(c), "Log")
 
         if initial_tab is not None and 0 <= int(initial_tab) < self.tabs.count():
             self.tabs.setCurrentIndex(int(initial_tab))
@@ -4643,6 +4670,7 @@ class SettingsDialog(QDialog):
         self.card_target.valueChanged.connect(self._refresh_log_tab)
         self.focus.valueChanged.connect(self._refresh_log_tab)
         self.cycle.valueChanged.connect(self._refresh_log_tab)
+        self.break_on_time_tolerance.valueChanged.connect(self._refresh_log_tab)
 
         self._sync_card_mode()
         self._sync_quiz_widgets()
@@ -5743,7 +5771,31 @@ class SettingsDialog(QDialog):
         return f"{s}s"
 
     @staticmethod
-    def _kpi_card(title: str) -> tuple[QFrame, QLabel]:
+    def _fmt_tokens(n: int | None) -> str:
+        if n is None:
+            return "–"
+        n = max(0, int(n))
+        if n >= 10000:
+            return f"{n / 1000.0:.1f}k"
+        if n >= 1000:
+            return f"{n / 1000.0:.2f}k".rstrip("0").rstrip(".")
+        return str(n)
+
+    @staticmethod
+    def _fmt_cost(usd: float | None) -> str:
+        if usd is None:
+            return "–"
+        v = max(0.0, float(usd))
+        if v == 0.0:
+            return "$0.00"
+        if v < 0.01:
+            return f"${v:.4f}"
+        if v < 1.0:
+            return f"${v:.4f}"
+        return f"${v:.2f}"
+
+    @staticmethod
+    def _kpi_card(title: str) -> tuple[QFrame, QLabel, QLabel]:
         card = QFrame()
         card.setObjectName("pomoKpiCard")
         card.setStyleSheet(
@@ -5754,7 +5806,7 @@ class SettingsDialog(QDialog):
             "}"
         )
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setContentsMargins(10, 7, 10, 7)
         lay.setSpacing(2)
         val = QLabel("–")
         val.setStyleSheet("font-size: 16px; font-weight: 600;")
@@ -5762,17 +5814,19 @@ class SettingsDialog(QDialog):
         cap.setStyleSheet("color: #7a828e; font-size: 11px;")
         lay.addWidget(val)
         lay.addWidget(cap)
-        return card, val
+        return card, val, cap
 
     def _log_tab(self, _c: dict) -> QWidget:
         w = QWidget()
         outer = QVBoxLayout(w)
-        outer.setContentsMargins(16, 14, 16, 14)
-        outer.setSpacing(10)
+        outer.setContentsMargins(16, 12, 16, 10)
+        outer.setSpacing(8)
 
         self._highlighted_cal_dates: set[str] = set()
         self._visible_log_entries: list[tuple[str, dict]] = []
         self._visible_break_entries: list[tuple[str, dict]] = []
+        self._visible_call_entries: list[tuple[str, dict]] = []
+        self._log_kpi_cache: dict[int, list[tuple[str, str]]] = {0: [], 1: [], 2: []}
 
         filter_row = QHBoxLayout()
         filter_row.setSpacing(6)
@@ -5802,14 +5856,10 @@ class SettingsDialog(QDialog):
 
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(8)
-        for attr, title in (
-            ("_kpi_sessions", "Sessions"),
-            ("_kpi_cards", "Cards"),
-            ("_kpi_time", "Focus time"),
-            ("_kpi_cycle", "Cycle status"),
-        ):
-            card, val_lbl = self._kpi_card(title)
-            setattr(self, attr, val_lbl)
+        self._kpi_cards: list[tuple[QLabel, QLabel]] = []
+        for title in ("Sessions", "Cards", "Focus time", "Avg retention"):
+            card, val_lbl, cap_lbl = self._kpi_card(title)
+            self._kpi_cards.append((val_lbl, cap_lbl))
             kpi_row.addWidget(card, 1)
         outer.addLayout(kpi_row)
 
@@ -5823,14 +5873,59 @@ class SettingsDialog(QDialog):
             "}"
         )
         sb_lay = QVBoxLayout(status_box)
-        sb_lay.setContentsMargins(10, 8, 10, 8)
+        sb_lay.setContentsMargins(10, 7, 10, 7)
         sb_lay.setSpacing(2)
         self.log_status_label = _note_label()
         self.log_status_label.setStyleSheet("font-size: 12px;")
         sb_lay.addWidget(self.log_status_label)
         outer.addWidget(status_box)
 
-        outer.addWidget(_section_heading("Completed focus sessions", top_margin=4))
+        nav_row = QHBoxLayout()
+        nav_row.setSpacing(0)
+        seg_wrap = QFrame()
+        seg_wrap.setObjectName("pomoLogSegWrap")
+        seg_wrap.setStyleSheet(
+            "QFrame#pomoLogSegWrap {"
+            "  background-color: rgba(128, 128, 128, 0.10);"
+            "  border: 1px solid rgba(128, 128, 128, 0.22);"
+            "  border-radius: 7px;"
+            "}"
+            "QFrame#pomoLogSegWrap QPushButton {"
+            "  border: none; border-radius: 5px; padding: 4px 14px; font-size: 12px;"
+            "  background: transparent;"
+            "}"
+            "QFrame#pomoLogSegWrap QPushButton:checked {"
+            "  background-color: #4d8257; color: #ffffff; font-weight: 600;"
+            "}"
+        )
+        seg_lay = QHBoxLayout(seg_wrap)
+        seg_lay.setContentsMargins(3, 3, 3, 3)
+        seg_lay.setSpacing(2)
+        self.log_page_sessions_btn = QPushButton("Sessions")
+        self.log_page_breaks_btn = QPushButton("Breaks")
+        self.log_page_calls_btn = QPushButton("Calls")
+        self.log_page_group = QButtonGroup(self)
+        self.log_page_group.setExclusive(True)
+        for idx, btn in enumerate(
+            (self.log_page_sessions_btn, self.log_page_breaks_btn, self.log_page_calls_btn)
+        ):
+            btn.setCheckable(True)
+            btn.setMinimumWidth(btn.sizeHint().width() + 8)
+            self.log_page_group.addButton(btn, idx)
+            seg_lay.addWidget(btn)
+        self.log_page_sessions_btn.setChecked(True)
+        self.log_page_group.idClicked.connect(self._on_log_page_changed)
+        nav_row.addWidget(seg_wrap)
+        nav_row.addStretch(1)
+        outer.addLayout(nav_row)
+
+        self.log_stack = QStackedWidget()
+
+        # Page 0: Sessions
+        sess_page = QWidget()
+        sp_lay = QVBoxLayout(sess_page)
+        sp_lay.setContentsMargins(0, 2, 0, 0)
+        sp_lay.setSpacing(6)
 
         self.log_table = QTableWidget(0, 8)
         self.log_table.setHorizontalHeaderLabels(
@@ -5842,7 +5937,6 @@ class SettingsDialog(QDialog):
         self.log_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.log_table.verticalHeader().setVisible(False)
         self.log_table.setShowGrid(False)
-        self.log_table.setMinimumHeight(140)
         hdr = self.log_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
@@ -5854,20 +5948,35 @@ class SettingsDialog(QDialog):
         hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setStretchLastSection(False)
         self.log_table.itemSelectionChanged.connect(self._update_log_detail)
-        outer.addWidget(self.log_table, 1)
+        sp_lay.addWidget(self.log_table, 1)
 
         self.log_empty_label = _note_label(
             "No completed focus sessions recorded for this view yet. Finished sessions "
             "persist permanently across days and Anki restarts."
         )
-        outer.addWidget(self.log_empty_label)
+        sp_lay.addWidget(self.log_empty_label)
 
         self.log_detail_label = _note_label()
-        outer.addWidget(self.log_detail_label)
+        sp_lay.addWidget(self.log_detail_label)
 
-        outer.addWidget(_section_heading("Break punctuality", top_margin=4))
-        self.breaks_summary_label = _note_label()
-        outer.addWidget(self.breaks_summary_label)
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 2, 0, 0)
+        btn_row.setSpacing(8)
+        self.log_gen_quiz_btn = QPushButton("Generate quizzes…")
+        self.log_gen_quiz_btn.clicked.connect(self._generate_quizzes_from_log)
+        self.log_open_bank_btn = QPushButton("Open in Quiz Bank…")
+        self.log_open_bank_btn.clicked.connect(self._open_bank_from_log)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.log_gen_quiz_btn)
+        btn_row.addWidget(self.log_open_bank_btn)
+        sp_lay.addLayout(btn_row)
+        self.log_stack.addWidget(sess_page)
+
+        # Page 1: Breaks
+        brk_page = QWidget()
+        bp_lay = QVBoxLayout(brk_page)
+        bp_lay.setContentsMargins(0, 2, 0, 0)
+        bp_lay.setSpacing(6)
 
         self.breaks_table = QTableWidget(0, 7)
         self.breaks_table.setHorizontalHeaderLabels(
@@ -5879,7 +5988,6 @@ class SettingsDialog(QDialog):
         self.breaks_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.breaks_table.verticalHeader().setVisible(False)
         self.breaks_table.setShowGrid(False)
-        self.breaks_table.setMinimumHeight(105)
         bhdr = self.breaks_table.horizontalHeader()
         bhdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         bhdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
@@ -5889,23 +5997,69 @@ class SettingsDialog(QDialog):
         bhdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         bhdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         bhdr.setStretchLastSection(False)
-        outer.addWidget(self.breaks_table, 1)
+        bp_lay.addWidget(self.breaks_table, 1)
 
-        btn_row = QHBoxLayout()
-        btn_row.setContentsMargins(0, 2, 0, 0)
-        btn_row.setSpacing(6)
-        self.log_reset_btn = QPushButton("Reset cycle")
-        self.log_reset_btn.clicked.connect(self._reset_cycle_from_ui)
-        self.log_gen_quiz_btn = QPushButton("Generate quizzes…")
-        self.log_gen_quiz_btn.clicked.connect(self._generate_quizzes_from_log)
-        self.log_open_bank_btn = QPushButton("Open in Quiz Bank…")
-        self.log_open_bank_btn.clicked.connect(self._open_bank_from_log)
-        btn_row.addWidget(self.log_reset_btn)
-        btn_row.addStretch(1)
-        btn_row.addWidget(self.log_gen_quiz_btn)
-        btn_row.addWidget(self.log_open_bank_btn)
-        outer.addLayout(btn_row)
+        self.breaks_empty_label = _note_label("No completed breaks recorded for this view yet.")
+        bp_lay.addWidget(self.breaks_empty_label)
+        self.log_stack.addWidget(brk_page)
+
+        # Page 2: Calls
+        calls_page = QWidget()
+        cp_lay = QVBoxLayout(calls_page)
+        cp_lay.setContentsMargins(0, 2, 0, 0)
+        cp_lay.setSpacing(6)
+
+        self.calls_table = QTableWidget(0, 7)
+        self.calls_table.setHorizontalHeaderLabels(
+            ["Date", "Time", "Type", "Model", "Tokens", "Cost", "Status"]
+        )
+        self.calls_table.setAlternatingRowColors(True)
+        self.calls_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.calls_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.calls_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.calls_table.verticalHeader().setVisible(False)
+        self.calls_table.setShowGrid(False)
+        chdr = self.calls_table.horizontalHeader()
+        chdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        chdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        chdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        chdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        chdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        chdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        chdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        chdr.setStretchLastSection(False)
+        self.calls_table.itemSelectionChanged.connect(self._update_call_detail)
+        cp_lay.addWidget(self.calls_table, 1)
+
+        self.calls_empty_label = _note_label(
+            "No AI quiz calls recorded for this view yet. API calls and real usage/costs will appear here automatically."
+        )
+        cp_lay.addWidget(self.calls_empty_label)
+
+        self.calls_detail_label = _note_label()
+        cp_lay.addWidget(self.calls_detail_label)
+        self.log_stack.addWidget(calls_page)
+
+        outer.addWidget(self.log_stack, 1)
         return w
+
+    def _on_log_page_changed(self, page_idx: int) -> None:
+        if hasattr(self, "log_stack") and 0 <= int(page_idx) < self.log_stack.count():
+            self.log_stack.setCurrentIndex(int(page_idx))
+            self._apply_log_kpis(int(page_idx))
+
+    def _apply_log_kpis(self, page_idx: int | None = None) -> None:
+        if not hasattr(self, "_kpi_cards"):
+            return
+        idx = int(page_idx) if page_idx is not None else (
+            self.log_stack.currentIndex() if hasattr(self, "log_stack") else 0
+        )
+        specs = self._log_kpi_cache.get(idx) or []
+        for slot, (val_lbl, cap_lbl) in enumerate(self._kpi_cards):
+            if slot < len(specs):
+                title, val = specs[slot]
+                cap_lbl.setText(title)
+                val_lbl.setText(val)
 
     def _on_log_all_days(self) -> None:
         self.log_all_days_btn.setChecked(True)
@@ -5951,19 +6105,25 @@ class SettingsDialog(QDialog):
         rollover = _rollover_hour()
         s_map = pomo.history_store.sessions_by_day(rollover)
         b_map = pomo.history_store.breaks_by_day(rollover)
+        c_map = pomo.history_store.api_calls_by_day(rollover)
         if pomo.today_log or today_key not in s_map:
             s_map[today_key] = [dict(x) for x in pomo.today_log]
         if pomo.today_breaks or today_key not in b_map:
             b_map[today_key] = [dict(x) for x in pomo.today_breaks]
 
-        session_days = {d for d, lst in s_map.items() if lst}
-        self._highlight_log_calendar_dates(session_days)
+        cal_days = (
+            {d for d, lst in s_map.items() if lst}
+            | {d for d, lst in b_map.items() if lst}
+            | {d for d, lst in c_map.items() if lst}
+        )
+        self._highlight_log_calendar_dates(cal_days)
 
         show_all = self.log_all_days_btn.isChecked()
         filter_day = None if show_all else self.log_date_edit.date().toString("yyyy-MM-dd")
 
         sessions_flat: list[tuple[str, dict]] = []
         breaks_flat: list[tuple[str, dict]] = []
+        calls_flat: list[tuple[str, dict]] = []
         if filter_day is None:
             for dk in sorted(s_map.keys(), reverse=True):
                 for entry in reversed(s_map[dk]):
@@ -5971,18 +6131,24 @@ class SettingsDialog(QDialog):
             for dk in sorted(b_map.keys(), reverse=True):
                 for br in reversed(b_map[dk]):
                     breaks_flat.append((dk, br))
-            self.log_filter_summary.setText(f"Showing all days ({len(session_days)} day(s))")
+            for dk in sorted(c_map.keys(), reverse=True):
+                for cl in reversed(c_map[dk]):
+                    calls_flat.append((dk, cl))
+            self.log_filter_summary.setText(f"Showing all days ({len(cal_days)} day(s))")
         else:
             for entry in reversed(s_map.get(filter_day) or []):
                 sessions_flat.append((filter_day, entry))
             for br in reversed(b_map.get(filter_day) or []):
                 breaks_flat.append((filter_day, br))
+            for cl in reversed(c_map.get(filter_day) or []):
+                calls_flat.append((filter_day, cl))
             self.log_filter_summary.setText(
                 f"Showing {history.format_day_label(filter_day, today_key)}"
             )
 
         self._visible_log_entries = sessions_flat
         self._visible_break_entries = breaks_flat
+        self._visible_call_entries = calls_flat
 
         every = max(1, int(self.cycle.value())) if hasattr(self, "cycle") else max(
             1, int(conf().get("sessions_before_long_break") or 4)
@@ -6008,10 +6174,61 @@ class SettingsDialog(QDialog):
         )
         sessions_left_to_long = every - pos_in_cycle
 
-        self._kpi_sessions.setText(str(len(sessions_flat)))
-        self._kpi_cards.setText(str(total_cards))
-        self._kpi_time.setText(self._fmt_duration(total_sec) if total_sec else "0m")
-        self._kpi_cycle.setText(f"{pos_in_cycle}/{every}")
+        # Contextual KPIs (Proposta A)
+        ret_num = 0.0
+        ret_den = 0.0
+        for _d, e in sessions_flat:
+            if e.get("retention") is not None:
+                w = max(1, int(e.get("cards") or 0))
+                ret_num += float(e["retention"]) * w
+                ret_den += w
+        avg_ret_txt = f"{round(ret_num / ret_den)}%" if ret_den > 0 else "–"
+        self._log_kpi_cache[0] = [
+            ("Sessions", str(len(sessions_flat))),
+            ("Cards", str(total_cards)),
+            ("Focus time", self._fmt_duration(total_sec) if total_sec else "0m"),
+            ("Avg retention", avg_ret_txt),
+        ]
+
+        tol = (
+            max(0, int(self.break_on_time_tolerance.value()))
+            if hasattr(self, "break_on_time_tolerance")
+            else max(0, int(conf().get("break_on_time_tolerance_seconds", 10)))
+        )
+        if breaks_flat:
+            on_time = sum(1 for _dk, b in breaks_flat if int(b.get("delta_sec") or 0) <= tol)
+            avg_delta = round(sum(int(b.get("delta_sec") or 0) for _dk, b in breaks_flat) / len(breaks_flat))
+            avg_quiz = round(sum(int(b.get("quiz_sec") or 0) for _dk, b in breaks_flat) / len(breaks_flat))
+            d_sign = "+" if avg_delta > 0 else ""
+            brk_kpis = [
+                ("Breaks", str(len(breaks_flat))),
+                (f"On time (\u2264{tol}s)", f"{on_time}/{len(breaks_flat)}"),
+                ("Avg delta", f"{d_sign}{avg_delta}s"),
+                ("Avg quiz time", f"{avg_quiz // 60}:{avg_quiz % 60:02d}" if avg_quiz > 0 else "0:00"),
+            ]
+        else:
+            brk_kpis = [
+                ("Breaks", "0"),
+                (f"On time (\u2264{tol}s)", "0/0"),
+                ("Avg delta", "–"),
+                ("Avg quiz time", "–"),
+            ]
+        self._log_kpi_cache[1] = brk_kpis
+
+        sum_tok = sum(int(cl.get("total_tokens") or 0) for _dk, cl in calls_flat)
+        any_tok = any(cl.get("total_tokens") is not None for _dk, cl in calls_flat)
+        sum_prompt = sum(int(cl.get("prompt_tokens") or 0) for _dk, cl in calls_flat if cl.get("prompt_tokens") is not None)
+        sum_cached = sum(int(cl.get("cached_tokens") or 0) for _dk, cl in calls_flat if cl.get("cached_tokens") is not None)
+        any_cached = any(cl.get("cached_tokens") is not None for _dk, cl in calls_flat)
+        sum_cost = sum(float(cl.get("cost_usd") or 0.0) for _dk, cl in calls_flat if cl.get("cost_usd") is not None)
+        any_cost = any(cl.get("cost_usd") is not None for _dk, cl in calls_flat)
+        self._log_kpi_cache[2] = [
+            ("Calls", str(len(calls_flat))),
+            ("Total tokens", self._fmt_tokens(sum_tok) if any_tok else ("0" if not calls_flat else "–")),
+            ("Cache hit", f"{round(100 * sum_cached / sum_prompt)}%" if (sum_prompt > 0 and any_cached) else "–"),
+            ("Total cost", self._fmt_cost(sum_cost) if any_cost else "–"),
+        ]
+        self._apply_log_kpis()
 
         if pomo.mode == FOCUS:
             if is_cards:
@@ -6038,6 +6255,7 @@ class SettingsDialog(QDialog):
             if q.get("note_ids")
         ]
 
+        # Populate Sessions table (Page 0)
         self.log_table.setRowCount(len(sessions_flat))
         has_rows = len(sessions_flat) > 0
         self.log_table.setVisible(has_rows)
@@ -6077,57 +6295,116 @@ class SettingsDialog(QDialog):
         self.log_table.clearSelection()
         self._update_log_detail()
 
+        # Populate Breaks table (Page 1)
         self.breaks_table.setRowCount(len(breaks_flat))
         has_breaks = len(breaks_flat) > 0
         self.breaks_table.setVisible(has_breaks)
-        if not has_breaks:
-            self.breaks_summary_label.setText(
-                "No completed breaks logged for this view yet."
+        self.breaks_empty_label.setVisible(not has_breaks)
+        for row, (dk, b) in enumerate(breaks_flat):
+            date_txt = history.format_day_label(dk, today_key)
+            num_txt = f"#{int(b.get('num') or row + 1)}"
+            kind_txt = "Long" if b.get("kind") == LONG else "Short"
+            t_sec = int(b.get("target_sec") or 0)
+            a_sec = int(b.get("actual_sec") or 0)
+            q_sec = int(b.get("quiz_sec") or 0)
+            p_sec = int(b.get("paused_sec") or 0)
+            d_sec = int(b.get("delta_sec") or 0)
+            tgt_txt = f"{t_sec // 60}:{t_sec % 60:02d}"
+            act_txt = f"{a_sec // 60}:{a_sec % 60:02d}"
+            qp_parts = []
+            if q_sec > 0:
+                qp_parts.append(f"quiz {q_sec // 60}:{q_sec % 60:02d}")
+            if p_sec > 0:
+                qp_parts.append(f"paused {p_sec // 60}:{p_sec % 60:02d}")
+            qp_txt = " · ".join(qp_parts) if qp_parts else "–"
+            abs_d = abs(d_sec)
+            d_txt = (
+                "0:00"
+                if d_sec == 0
+                else (f"{'+' if d_sec > 0 else '-'}{abs_d // 60}:{abs_d % 60:02d}")
             )
-        else:
-            tol = max(0, int(self.break_on_time_tolerance.value())) if hasattr(self, "break_on_time_tolerance") else max(0, int(conf().get("break_on_time_tolerance_seconds", 10)))
-            on_time = sum(1 for _dk, b in breaks_flat if int(b.get("delta_sec") or 0) <= tol)
-            avg_delta = round(sum(int(b.get("delta_sec") or 0) for _dk, b in breaks_flat) / len(breaks_flat))
-            avg_quiz = round(sum(int(b.get("quiz_sec") or 0) for _dk, b in breaks_flat) / len(breaks_flat))
-            d_sign = "+" if avg_delta > 0 else ""
-            quiz_part = f" · avg quiz {avg_quiz // 60}:{avg_quiz % 60:02d}" if avg_quiz > 0 else ""
-            self.breaks_summary_label.setText(
-                f"On time {on_time}/{len(breaks_flat)} (\u2264{tol}s) · avg delta {d_sign}{avg_delta}s{quiz_part}"
-            )
-            for row, (dk, b) in enumerate(breaks_flat):
-                date_txt = history.format_day_label(dk, today_key)
-                num_txt = f"#{int(b.get('num') or row + 1)}"
-                kind_txt = "Long" if b.get("kind") == LONG else "Short"
-                t_sec = int(b.get("target_sec") or 0)
-                a_sec = int(b.get("actual_sec") or 0)
-                q_sec = int(b.get("quiz_sec") or 0)
-                p_sec = int(b.get("paused_sec") or 0)
-                d_sec = int(b.get("delta_sec") or 0)
-                tgt_txt = f"{t_sec // 60}:{t_sec % 60:02d}"
-                act_txt = f"{a_sec // 60}:{a_sec % 60:02d}"
-                qp_parts = []
-                if q_sec > 0:
-                    qp_parts.append(f"quiz {q_sec // 60}:{q_sec % 60:02d}")
-                if p_sec > 0:
-                    qp_parts.append(f"paused {p_sec // 60}:{p_sec % 60:02d}")
-                qp_txt = " · ".join(qp_parts) if qp_parts else "–"
-                abs_d = abs(d_sec)
-                d_txt = (
-                    "0:00"
-                    if d_sec == 0
-                    else (f"{'+' if d_sec > 0 else '-'}{abs_d // 60}:{abs_d % 60:02d}")
-                )
-                for col, text in enumerate((date_txt, num_txt, kind_txt, tgt_txt, act_txt, qp_txt, d_txt)):
-                    item = QTableWidgetItem(text)
+            for col, text in enumerate((date_txt, num_txt, kind_txt, tgt_txt, act_txt, qp_txt, d_txt)):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if col == 6:
+                    if d_sec <= tol:
+                        item.setForeground(QColor("#4d8257"))
+                    elif d_sec <= max(60, tol):
+                        item.setForeground(QColor("#b88418"))
+                    else:
+                        item.setForeground(QColor("#c4705a"))
+                self.breaks_table.setItem(row, col, item)
+
+        # Populate Calls table (Page 2)
+        self.calls_table.setRowCount(len(calls_flat))
+        has_calls = len(calls_flat) > 0
+        self.calls_table.setVisible(has_calls)
+        self.calls_empty_label.setVisible(not has_calls)
+        for row, (dk, cl) in enumerate(calls_flat):
+            date_txt = history.format_day_label(dk, today_key)
+            time_txt = str(cl.get("time_str") or "–")
+            ctype_txt = str(cl.get("call_type") or "generate").capitalize()
+            model_txt = str(cl.get("model") or "–")
+            pt = cl.get("prompt_tokens")
+            ct = cl.get("completion_tokens")
+            tot = cl.get("total_tokens")
+            if pt is not None and ct is not None:
+                tok_txt = f"{self._fmt_tokens(pt)}+{self._fmt_tokens(ct)}"
+            elif tot is not None:
+                tok_txt = self._fmt_tokens(tot)
+            else:
+                tok_txt = "–"
+            cost_txt = self._fmt_cost(cl.get("cost_usd"))
+            status_ok = cl.get("status") != "error"
+            st_txt = "OK" if status_ok else "Error"
+            for col, text in enumerate((date_txt, time_txt, ctype_txt, model_txt, tok_txt, cost_txt, st_txt)):
+                item = QTableWidgetItem(text)
+                if col != 3:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    if col == 6:
-                        if d_sec <= tol:
-                            item.setForeground(QColor("#4d8257"))
-                        elif d_sec <= max(60, tol):
-                            item.setForeground(QColor("#b88418"))
-                        else:
-                            item.setForeground(QColor("#c4705a"))
-                    self.breaks_table.setItem(row, col, item)
+                if col == 6:
+                    item.setForeground(QColor("#4d8257" if status_ok else "#c4705a"))
+                self.calls_table.setItem(row, col, item)
+
+        self.calls_table.clearSelection()
+        self._update_call_detail()
+
+    def _update_call_detail(self, *_args) -> None:
+        if not hasattr(self, "calls_detail_label"):
+            return
+        if not self._visible_call_entries:
+            self.calls_detail_label.setText("")
+            return
+        rows = (
+            sorted({idx.row() for idx in self.calls_table.selectionModel().selectedRows()})
+            if self.calls_table.selectionModel()
+            else []
+        )
+        idx = rows[0] if rows else 0
+        if not (0 <= idx < len(self._visible_call_entries)):
+            self.calls_detail_label.setText("")
+            return
+        dk, cl = self._visible_call_entries[idx]
+        lbl = history.format_day_label(dk, _study_day_key())
+        parts = [f"{lbl} {cl.get('time_str') or ''}"]
+        if cl.get("provider"):
+            parts.append(str(cl["provider"]))
+        if cl.get("model"):
+            parts.append(str(cl["model"]))
+        if cl.get("prompt_tokens") is not None or cl.get("completion_tokens") is not None:
+            p_s = f"{int(cl.get('prompt_tokens') or 0):,} in"
+            if cl.get("cached_tokens"):
+                p_s += f" ({int(cl['cached_tokens']):,} cached)"
+            c_s = f"{int(cl.get('completion_tokens') or 0):,} out"
+            if cl.get("reasoning_tokens"):
+                c_s += f" ({int(cl['reasoning_tokens']):,} reasoning)"
+            parts.append(f"{p_s} / {c_s}")
+        if cl.get("elapsed_ms"):
+            parts.append(f"{float(cl['elapsed_ms']) / 1000.0:.1f}s")
+        if cl.get("cost_usd") is not None:
+            parts.append(self._fmt_cost(cl["cost_usd"]))
+        if cl.get("status") == "error" and cl.get("error"):
+            parts.append(f"Error: {cl['error']}")
+        self.calls_detail_label.setText(" · ".join(parts))
 
     def _log_target_entries(self) -> list[tuple[str, dict]]:
         rows = (
@@ -6230,18 +6507,6 @@ class SettingsDialog(QDialog):
             tooltip("No flashcards recorded for these session(s).", period=2400)
             return
         QuizBankDialog(self, note_ids_filter=set(nids), filter_label=lbl).exec()
-        self._refresh_log_tab()
-
-    def _reset_cycle_from_ui(self) -> None:
-        ans = QMessageBox.question(
-            self,
-            "Reset cycle",
-            "Reset completed sessions in the current cycle back to 0 and restart this phase? Logged session history remains saved.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if ans != QMessageBox.StandardButton.Yes:
-            return
-        pomo.reset_cycle()
         self._refresh_log_tab()
 
     # ------------------------------------------------------------------ values

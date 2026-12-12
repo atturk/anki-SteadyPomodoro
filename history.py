@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -92,12 +93,14 @@ def reconstruct_ts(day_key: str, hhmm: str, rollover_hour: int = 4) -> float:
 
 
 class HistoryStore:
-    """Persistent atomic JSON registry of completed focus sessions and breaks."""
+    """Persistent atomic JSON registry of completed focus sessions, breaks, and AI calls."""
 
     def __init__(self, path: str) -> None:
         self.path = path
+        self._lock = threading.RLock()
         self.sessions: list[dict] = []
         self.breaks: list[dict] = []
+        self.api_calls: list[dict] = []
         self._seq = 0
         self.load()
 
@@ -106,37 +109,49 @@ class HistoryStore:
         return f"{prefix}_{int(ts * 1000)}_{self._seq}"
 
     def load(self) -> None:
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                raw_s = data.get("sessions")
-                raw_b = data.get("breaks")
-                self.sessions = [dict(x) for x in (raw_s or []) if isinstance(x, dict)]
-                self.breaks = [dict(x) for x in (raw_b or []) if isinstance(x, dict)]
-            else:
+        with self._lock:
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    raw_s = data.get("sessions")
+                    raw_b = data.get("breaks")
+                    raw_c = data.get("api_calls")
+                    self.sessions = [dict(x) for x in (raw_s or []) if isinstance(x, dict)]
+                    self.breaks = [dict(x) for x in (raw_b or []) if isinstance(x, dict)]
+                    self.api_calls = [
+                        self._normalize_call(dict(x))
+                        for x in (raw_c or [])
+                        if isinstance(x, dict)
+                    ]
+                else:
+                    self.sessions = []
+                    self.breaks = []
+                    self.api_calls = []
+            except (OSError, ValueError):
                 self.sessions = []
                 self.breaks = []
-        except (OSError, ValueError):
-            self.sessions = []
-            self.breaks = []
-        self.sessions.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
-        self.breaks.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
+                self.api_calls = []
+            self.sessions.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
+            self.breaks.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
+            self.api_calls.sort(key=lambda x: float(x.get("ts") or 0.0))
 
     def save(self) -> None:
-        try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            tmp = f"{self.path}.tmp"
-            payload = {
-                "version": 1,
-                "sessions": self.sessions,
-                "breaks": self.breaks,
-            }
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False)
-            os.replace(tmp, self.path)
-        except OSError:
-            pass
+        with self._lock:
+            try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                tmp = f"{self.path}.tmp"
+                payload = {
+                    "version": 1,
+                    "sessions": self.sessions,
+                    "breaks": self.breaks,
+                    "api_calls": self.api_calls,
+                }
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False)
+                os.replace(tmp, self.path)
+            except OSError:
+                pass
 
     def _normalize_session(self, entry: dict, fallback_day: str = "", rollover_hour: int = 4) -> dict:
         rec = dict(entry)
@@ -203,38 +218,124 @@ class HistoryStore:
             int(b.get("target_sec") or 0),
         )
 
+    @staticmethod
+    def _opt_int(val) -> int | None:
+        if val is None or val == "":
+            return None
+        try:
+            return max(0, int(val))
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _opt_float(val) -> float | None:
+        if val is None or val == "":
+            return None
+        try:
+            v = float(val)
+            return v if v >= 0.0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def _normalize_call(self, entry: dict) -> dict:
+        rec = dict(entry)
+        ts = rec.get("ts")
+        ts_val = float(ts) if ts is not None else time.time()
+        rec["ts"] = ts_val
+        if not rec.get("time_str"):
+            rec["time_str"] = datetime.fromtimestamp(ts_val).strftime("%H:%M")
+        if not rec.get("id"):
+            rec["id"] = self._next_id("c", ts_val)
+        ctype = str(rec.get("call_type") or "generate").strip().lower()
+        if ctype not in ("generate", "regenerate", "critique", "repair", "test"):
+            ctype = "generate"
+        rec["call_type"] = ctype
+        rec["provider"] = str(rec.get("provider") or "").strip()
+        rec["model"] = str(rec.get("model") or "").strip()
+        rec["prompt_tokens"] = self._opt_int(rec.get("prompt_tokens"))
+        rec["completion_tokens"] = self._opt_int(rec.get("completion_tokens"))
+        tot = self._opt_int(rec.get("total_tokens"))
+        if tot is None and (rec["prompt_tokens"] is not None or rec["completion_tokens"] is not None):
+            tot = int(rec["prompt_tokens"] or 0) + int(rec["completion_tokens"] or 0)
+        rec["total_tokens"] = tot
+        rec["cached_tokens"] = self._opt_int(rec.get("cached_tokens"))
+        rec["reasoning_tokens"] = self._opt_int(rec.get("reasoning_tokens"))
+        rec["cost_usd"] = self._opt_float(rec.get("cost_usd"))
+        rec["cost_source"] = str(rec.get("cost_source") or "unavailable").strip()
+        rec["generation_id"] = str(rec.get("generation_id") or "").strip()
+        try:
+            rec["elapsed_ms"] = max(0, int(rec.get("elapsed_ms") or 0))
+        except (TypeError, ValueError):
+            rec["elapsed_ms"] = 0
+        st = str(rec.get("status") or "ok").strip().lower()
+        rec["status"] = "error" if st == "error" else "ok"
+        rec["error"] = str(rec.get("error") or "")[:300]
+        return rec
+
     def add_session(self, entry: dict, *, save: bool = True) -> dict:
-        rec = self._normalize_session(entry)
-        rec_id = str(rec["id"])
-        rec_sig = self._session_sig(rec)
-        for existing in self.sessions:
-            if str(existing.get("id") or "") == rec_id or self._session_sig(existing) == rec_sig:
-                return dict(existing)
-        self.sessions.append(rec)
-        self.sessions.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
-        if save:
-            self.save()
-        return dict(rec)
+        with self._lock:
+            rec = self._normalize_session(entry)
+            rec_id = str(rec["id"])
+            rec_sig = self._session_sig(rec)
+            for existing in self.sessions:
+                if str(existing.get("id") or "") == rec_id or self._session_sig(existing) == rec_sig:
+                    return dict(existing)
+            self.sessions.append(rec)
+            self.sessions.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
+            if save:
+                self.save()
+            return dict(rec)
 
     def pop_last_session(self) -> dict | None:
-        if not self.sessions:
-            return None
-        removed = self.sessions.pop()
-        self.save()
-        return dict(removed)
+        with self._lock:
+            if not self.sessions:
+                return None
+            removed = self.sessions.pop()
+            self.save()
+            return dict(removed)
 
     def add_break(self, entry: dict, *, save: bool = True) -> dict:
-        rec = self._normalize_break(entry)
-        rec_id = str(rec["id"])
-        rec_sig = self._break_sig(rec)
-        for existing in self.breaks:
-            if str(existing.get("id") or "") == rec_id or self._break_sig(existing) == rec_sig:
-                return dict(existing)
-        self.breaks.append(rec)
-        self.breaks.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
-        if save:
-            self.save()
-        return dict(rec)
+        with self._lock:
+            rec = self._normalize_break(entry)
+            rec_id = str(rec["id"])
+            rec_sig = self._break_sig(rec)
+            for existing in self.breaks:
+                if str(existing.get("id") or "") == rec_id or self._break_sig(existing) == rec_sig:
+                    return dict(existing)
+            self.breaks.append(rec)
+            self.breaks.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
+            if save:
+                self.save()
+            return dict(rec)
+
+    def add_api_call(self, entry: dict, *, save: bool = True) -> dict:
+        with self._lock:
+            rec = self._normalize_call(entry)
+            rec_id = str(rec["id"])
+            for existing in self.api_calls:
+                if str(existing.get("id") or "") == rec_id:
+                    return dict(existing)
+            self.api_calls.append(rec)
+            self.api_calls.sort(key=lambda x: float(x.get("ts") or 0.0))
+            if save:
+                self.save()
+            return dict(rec)
+
+    def update_api_call(self, call_id: str, updates: dict, *, save: bool = True) -> bool:
+        if not call_id or not isinstance(updates, dict):
+            return False
+        with self._lock:
+            for idx, existing in enumerate(self.api_calls):
+                if str(existing.get("id") or "") == str(call_id):
+                    merged = dict(existing)
+                    for k, v in updates.items():
+                        if v is not None or k in ("error",):
+                            merged[k] = v
+                    self.api_calls[idx] = self._normalize_call(merged)
+                    if save:
+                        self.save()
+                    return True
+            return False
 
     def migrate_legacy_day(
         self,
@@ -246,67 +347,81 @@ class HistoryStore:
         """Migrates unarchived today_log / today_breaks from session_state.json without duplicates."""
         if not day_key or (not sessions and not breaks):
             return False
-        changed = False
-        existing_s_sigs = {self._session_sig(x) for x in self.sessions}
-        existing_s_legacy = {
-            (study_day_for_ts(float(x.get("ended_ts") or 0.0), rollover_hour), str(x.get("ended_at") or ""), int(x.get("cards") or 0), tuple(int(n) for n in (x.get("note_ids") or [])))
-            for x in self.sessions
-        }
-        for s in sessions or []:
-            rec = self._normalize_session(s, fallback_day=day_key, rollover_hour=rollover_hour)
-            legacy_k = (day_key, str(rec.get("ended_at") or ""), int(rec.get("cards") or 0), tuple(rec.get("note_ids") or []))
-            if self._session_sig(rec) in existing_s_sigs or legacy_k in existing_s_legacy:
-                continue
-            self.sessions.append(rec)
-            existing_s_sigs.add(self._session_sig(rec))
-            existing_s_legacy.add(legacy_k)
-            changed = True
+        with self._lock:
+            changed = False
+            existing_s_sigs = {self._session_sig(x) for x in self.sessions}
+            existing_s_legacy = {
+                (study_day_for_ts(float(x.get("ended_ts") or 0.0), rollover_hour), str(x.get("ended_at") or ""), int(x.get("cards") or 0), tuple(int(n) for n in (x.get("note_ids") or [])))
+                for x in self.sessions
+            }
+            for s in sessions or []:
+                rec = self._normalize_session(s, fallback_day=day_key, rollover_hour=rollover_hour)
+                legacy_k = (day_key, str(rec.get("ended_at") or ""), int(rec.get("cards") or 0), tuple(rec.get("note_ids") or []))
+                if self._session_sig(rec) in existing_s_sigs or legacy_k in existing_s_legacy:
+                    continue
+                self.sessions.append(rec)
+                existing_s_sigs.add(self._session_sig(rec))
+                existing_s_legacy.add(legacy_k)
+                changed = True
 
-        existing_b_sigs = {self._break_sig(x) for x in self.breaks}
-        existing_b_legacy = {
-            (study_day_for_ts(float(x.get("ended_ts") or 0.0), rollover_hour), str(x.get("ended_at") or ""), int(x.get("actual_sec") or 0))
-            for x in self.breaks
-        }
-        for b in breaks or []:
-            rec = self._normalize_break(b, fallback_day=day_key, rollover_hour=rollover_hour)
-            legacy_k = (day_key, str(rec.get("ended_at") or ""), int(rec.get("actual_sec") or 0))
-            if self._break_sig(rec) in existing_b_sigs or legacy_k in existing_b_legacy:
-                continue
-            self.breaks.append(rec)
-            existing_b_sigs.add(self._break_sig(rec))
-            existing_b_legacy.add(legacy_k)
-            changed = True
+            existing_b_sigs = {self._break_sig(x) for x in self.breaks}
+            existing_b_legacy = {
+                (study_day_for_ts(float(x.get("ended_ts") or 0.0), rollover_hour), str(x.get("ended_at") or ""), int(x.get("actual_sec") or 0))
+                for x in self.breaks
+            }
+            for b in breaks or []:
+                rec = self._normalize_break(b, fallback_day=day_key, rollover_hour=rollover_hour)
+                legacy_k = (day_key, str(rec.get("ended_at") or ""), int(rec.get("actual_sec") or 0))
+                if self._break_sig(rec) in existing_b_sigs or legacy_k in existing_b_legacy:
+                    continue
+                self.breaks.append(rec)
+                existing_b_sigs.add(self._break_sig(rec))
+                existing_b_legacy.add(legacy_k)
+                changed = True
 
-        if changed:
-            self.sessions.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
-            self.breaks.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
-            self.save()
-        return changed
+            if changed:
+                self.sessions.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
+                self.breaks.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
+                self.save()
+            return changed
 
     def sessions_by_day(self, rollover_hour: int = 4) -> dict[str, list[dict]]:
         """Buckets all sessions dynamically by `rollover_hour`, assigning 1-based `num` per day."""
-        grouped: dict[str, list[dict]] = {}
-        for s in self.sessions:
-            day = study_day_for_ts(float(s.get("ended_ts") or 0.0), rollover_hour)
-            grouped.setdefault(day, []).append(dict(s))
-        for day, entries in grouped.items():
-            entries.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
-            for idx, entry in enumerate(entries, start=1):
-                entry["num"] = idx
-        return dict(sorted(grouped.items()))
+        with self._lock:
+            grouped: dict[str, list[dict]] = {}
+            for s in self.sessions:
+                day = study_day_for_ts(float(s.get("ended_ts") or 0.0), rollover_hour)
+                grouped.setdefault(day, []).append(dict(s))
+            for day, entries in grouped.items():
+                entries.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
+                for idx, entry in enumerate(entries, start=1):
+                    entry["num"] = idx
+            return dict(sorted(grouped.items()))
 
     def breaks_by_day(self, rollover_hour: int = 4) -> dict[str, list[dict]]:
         """Buckets all breaks dynamically by `rollover_hour`, keeping sequential order."""
-        grouped: dict[str, list[dict]] = {}
-        for b in self.breaks:
-            day = study_day_for_ts(float(b.get("ended_ts") or 0.0), rollover_hour)
-            grouped.setdefault(day, []).append(dict(b))
-        for day, entries in grouped.items():
-            entries.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
-            for idx, entry in enumerate(entries, start=1):
-                if entry.get("num") is None:
-                    entry["num"] = idx
-        return dict(sorted(grouped.items()))
+        with self._lock:
+            grouped: dict[str, list[dict]] = {}
+            for b in self.breaks:
+                day = study_day_for_ts(float(b.get("ended_ts") or 0.0), rollover_hour)
+                grouped.setdefault(day, []).append(dict(b))
+            for day, entries in grouped.items():
+                entries.sort(key=lambda x: float(x.get("ended_ts") or 0.0))
+                for idx, entry in enumerate(entries, start=1):
+                    if entry.get("num") is None:
+                        entry["num"] = idx
+            return dict(sorted(grouped.items()))
+
+    def api_calls_by_day(self, rollover_hour: int = 4) -> dict[str, list[dict]]:
+        """Buckets all LLM API calls dynamically by `rollover_hour`."""
+        with self._lock:
+            grouped: dict[str, list[dict]] = {}
+            for c in self.api_calls:
+                day = study_day_for_ts(float(c.get("ts") or 0.0), rollover_hour)
+                grouped.setdefault(day, []).append(dict(c))
+            for day, entries in grouped.items():
+                entries.sort(key=lambda x: float(x.get("ts") or 0.0))
+            return dict(sorted(grouped.items()))
 
     def available_days(self, rollover_hour: int = 4) -> list[str]:
         """Returns sorted YYYY-MM-DD study days that have at least 1 logged session."""
