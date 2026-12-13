@@ -656,7 +656,10 @@ html.sp-lock-scroll, html.sp-lock-scroll body {
 /* ---------- break layout ----------
    Stacked and centred by default. With a game on and room to spare, the time and
    message sit on the left, the game on the right and the stats along the bottom. */
-#sp-break .sp-break-inner { display: grid; grid-template-areas: "info" "stats" "game"; justify-items: center; }
+#sp-break .sp-break-inner {
+  display: grid; grid-template-areas: "info" "stats" "game"; justify-items: center;
+  zoom: var(--sp-zoom, 1);
+}
 .sp-b-info { grid-area: info; }
 .sp-b-stats { grid-area: stats; width: 100%; }
 .sp-b-game { grid-area: game; }
@@ -691,6 +694,7 @@ html.sp-lock-scroll, html.sp-lock-scroll body {
 }
 #sp-root.sp-quiz-open #sp-quiz-panel {
   animation: sp-quiz-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  max-height: calc((100vh - 56px) / var(--sp-zoom, 1));
 }
 
 #sp-quiz-panel {
@@ -829,9 +833,17 @@ html.sp-lock-scroll, html.sp-lock-scroll body {
   cursor: pointer; text-align: left;
   transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
 }
-.sp-q-opt:hover:not(.sp-q-locked) {
+.sp-q-opt:hover:not(.sp-q-locked),
+.sp-q-opt.sp-q-kb-focus:not(.sp-q-locked) {
   border-color: var(--sp-accent);
-  background: rgba(125, 154, 132, 0.1);
+  background: rgba(125, 154, 132, 0.12);
+}
+.sp-q-opt.sp-q-kb-focus:not(.sp-q-locked) {
+  box-shadow: 0 0 0 2px rgba(125, 154, 132, 0.28);
+}
+.sp-q-opt.sp-q-kb-focus:not(.sp-q-locked) .sp-q-letter {
+  background: var(--sp-accent);
+  color: #fff;
 }
 .sp-q-opt.sp-q-locked { cursor: default; }
 .sp-q-opt.sp-q-dim { opacity: 0.56; }

@@ -23,6 +23,7 @@ from aqt import gui_hooks, mw
 from aqt.qt import (
     QAbstractItemView,
     QAction,
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QColor,
@@ -158,6 +159,10 @@ DEFAULTS = {
     "show_thread": True,
     "break_screen": True,
     "break_screen_shortcut": "",
+    "break_zoom": 1.0,
+    "break_zoom_in_shortcut": "",
+    "break_zoom_out_shortcut": "",
+    "break_zoom_reset_shortcut": "",
     "break_tolerance_seconds": 5,
     "break_on_time_tolerance_seconds": 10,
     "auto_sync_on_break": False,
@@ -1682,6 +1687,33 @@ class Pomodoro:
         self._resume_from_quiz()
         self.push()
 
+    def reset_quiz(self, quiz_id: str) -> None:
+        if not self.quiz_open or not quiz_id:
+            return
+        self.quiz_bank.reset_items([quiz_id])
+        self.quiz_answers.pop(quiz_id, None)
+        for idx, q in enumerate(self.quiz_items):
+            if q["id"] == quiz_id:
+                updated = dict(q)
+                updated["status"] = "unanswered"
+                self.quiz_items[idx] = quiz.shuffle_quiz_options(updated)
+                break
+        self.push()
+
+    def adjust_break_zoom(self, delta: float | None) -> float:
+        c = conf()
+        if delta is None:
+            new_z = 1.0
+        else:
+            cur = float(c.get("break_zoom", 1.0) or 1.0)
+            new_z = round(max(0.6, min(2.0, cur + float(delta))), 2)
+        c["break_zoom"] = new_z
+        mw.addonManager.writeConfig(ADDON, c)
+        tooltip(f"Zoom {round(new_z * 100)}%", period=1200)
+        self.push()
+        _refresh_open_review_dialogs()
+        return new_z
+
     def open_quiz_note(self, nid: int) -> None:
         try:
             import aqt
@@ -2360,6 +2392,7 @@ class Pomodoro:
             "show_time": bool(c["show_time"]),
             "show_thread": bool(c["show_thread"]),
             "break_screen": cover_visible,
+            "break_zoom": round(max(0.6, min(2.0, float(c.get("break_zoom", 1.0) or 1.0))), 2),
             "tolerance": bool(self.is_tolerance_active()),
             "break_paused_manual": bool(
                 self.mode != FOCUS
@@ -2849,6 +2882,10 @@ def on_js_message(handled, message: str, context):
         qid = parts[2]
         QTimer.singleShot(0, lambda q=qid: pomo.delete_quiz(q))
         return (True, None)
+    if cmd == "quizreset" and len(parts) >= 3:
+        qid = parts[2]
+        QTimer.singleShot(0, lambda q=qid: pomo.reset_quiz(q))
+        return (True, None)
     if cmd == "quizregenmodal" and len(parts) >= 3:
         pomo.quiz_regen_modal_open = parts[2] == "1"
         _sync_reviewer_lock()
@@ -2986,6 +3023,29 @@ def _refresh_menu(preview: dict | None = None) -> None:
         else:
             bs_act.setEnabled(True)
             bs_act.setText("Show break screen" if pomo.break_screen_hidden else "Hide break screen")
+    _sync_zoom_shortcuts(c)
+
+
+def _sync_zoom_shortcuts(c: dict | None = None) -> None:
+    cfg = c or conf()
+    mapping = (
+        ("zoom_in", "break_zoom_in_shortcut"),
+        ("zoom_out", "break_zoom_out_shortcut"),
+        ("zoom_reset", "break_zoom_reset_shortcut"),
+    )
+    for act_key, conf_key in mapping:
+        act = _menu_actions.get(act_key)
+        if act is None:
+            continue
+        seq = str(cfg.get(conf_key) or "").strip()
+        act.setShortcut(QKeySequence(seq))
+        act.setEnabled(bool(seq))
+
+
+def _trigger_break_zoom(delta: float | None) -> None:
+    active_win = QApplication.activeWindow() if QApplication.instance() is not None else None
+    if isinstance(active_win, QuizReviewDialog) or pomo.is_break_covered():
+        pomo.adjust_break_zoom(delta)
 
 
 def show_prayer_times() -> None:
@@ -3042,7 +3102,29 @@ def setup_menu() -> None:
     menu.addAction(info_act)
 
     menu.aboutToShow.connect(_refresh_menu)
-    _menu_actions.update(toggle=toggle, break_screen=break_toggle, prayers=prayers)
+    zoom_in_act = QAction("Break/quiz zoom in", mw)
+    zoom_in_act.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+    zoom_in_act.triggered.connect(lambda _checked=False: _trigger_break_zoom(0.1))
+    mw.addAction(zoom_in_act)
+
+    zoom_out_act = QAction("Break/quiz zoom out", mw)
+    zoom_out_act.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+    zoom_out_act.triggered.connect(lambda _checked=False: _trigger_break_zoom(-0.1))
+    mw.addAction(zoom_out_act)
+
+    zoom_reset_act = QAction("Break/quiz zoom reset", mw)
+    zoom_reset_act.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+    zoom_reset_act.triggered.connect(lambda _checked=False: _trigger_break_zoom(None))
+    mw.addAction(zoom_reset_act)
+
+    _menu_actions.update(
+        toggle=toggle,
+        break_screen=break_toggle,
+        prayers=prayers,
+        zoom_in=zoom_in_act,
+        zoom_out=zoom_out_act,
+        zoom_reset=zoom_reset_act,
+    )
     _refresh_menu()
     # Delay initial menubar counter creation slightly so other addons (like AnkiHub) finish adding their menus first.
     QTimer.singleShot(1500, _refresh_menu)
@@ -3687,6 +3769,14 @@ def _register_review_dialog(dlg: "QuizReviewDialog") -> None:
     )
 
 
+def _refresh_open_review_dialogs() -> None:
+    for dlg in list(_open_quiz_review_dialogs):
+        try:
+            dlg._push()
+        except Exception:
+            pass
+
+
 class QuizReviewDialog(QDialog):
     """Floating quiz review window reusing the Qbank quiz panel outside breaks."""
 
@@ -3699,7 +3789,13 @@ class QuizReviewDialog(QDialog):
             <span id="sp-q-more-badge">Adding new…</span>
           </div>
           <div class="sp-q-head-actions">
-            <span class="sp-q-icon-btn sp-q-del-btn" role="button" id="sp-q-del" data-local="quizdelask" title="Delete this quiz">
+            <span class="sp-q-icon-btn" role="button" id="sp-q-reset" data-local="quizreset" title="Reset this quiz to unanswered">
+              <svg viewBox="0 0 16 16"><path d="M3.4 6.2H11a2.8 2.8 0 1 1 0 5.6H6.2"/><path d="M5.6 3.8 3.2 6.2l2.4 2.4"/></svg>
+            </span>
+            <span class="sp-q-icon-btn" role="button" id="sp-q-regen" data-local="quizdelregenopen" title="Delete &amp; regenerate this question with AI">
+              <svg viewBox="0 0 16 16"><path d="M8 2.2l1.2 3.4 3.4 1.2-3.4 1.2L8 11.4 6.8 8 3.4 6.8l3.4-1.2z"/><path d="M12.4 10.2l.5 1.4 1.4.5-1.4.5-.5 1.4-.5-1.4-1.4-.5 1.4-.5z"/></svg>
+            </span>
+            <span class="sp-q-icon-btn sp-q-del-btn" role="button" id="sp-q-del" data-local="quizdelask" title="Delete this quiz permanently">
               <svg viewBox="0 0 16 16"><path d="M3.2 4.4h9.6M6 4.4V3.1h4v1.3M4.8 4.4l.6 8.3h5.2l.6-8.3"/></svg>
             </span>
             <span class="sp-q-icon-btn" role="button" id="sp-q-close" data-local="close" title="Close quiz review window">
@@ -3786,8 +3882,36 @@ class QuizReviewDialog(QDialog):
       var st = null;
       var pendingDelId = "";
       var regenModalId = "";
+      var focusedOpt = -1;
+      var focusedQuizId = "";
       var $ = function (id) { return document.getElementById(id); };
       function send(cmd) { if (typeof pycmd === "function") pycmd("spreview:" + cmd); }
+
+      function applyOptFocus() {
+        var host = $("sp-q-options");
+        if (!host) return;
+        var btns = host.querySelectorAll(".sp-q-opt");
+        for (var i = 0; i < btns.length; i++) {
+          var on = (i === focusedOpt);
+          btns[i].classList.toggle("sp-q-kb-focus", on);
+          if (on && btns[i].scrollIntoView) {
+            try { btns[i].scrollIntoView({ block: "nearest" }); } catch (_e) {}
+          }
+        }
+      }
+
+      function confirmOpt() {
+        if (!st || st.loading || st.regenerating || st.completed || regenModalId) return false;
+        var cur = st.current;
+        if (!cur || cur.chosen != null || focusedOpt < 0) return false;
+        var opts = Array.isArray(cur.options) ? cur.options : [];
+        if (focusedOpt >= opts.length) return false;
+        var pick = focusedOpt;
+        focusedOpt = -1;
+        applyOptFocus();
+        send("answer:" + cur.id + ":" + pick);
+        return true;
+      }
 
       function closeRegen() {
         regenModalId = "";
@@ -3817,12 +3941,16 @@ class QuizReviewDialog(QDialog):
       function render(q) {
         st = q;
         var root = $("sp-root");
-        if (root) root.classList.toggle("sp-night", !!(q && q.night));
+        if (root) {
+          root.classList.toggle("sp-night", !!(q && q.night));
+          root.style.setProperty("--sp-zoom", String((q && q.break_zoom) || 1));
+        }
         if (!q) return;
 
         var skel = $("sp-q-skeleton"), errBox = $("sp-q-error"), body = $("sp-q-body"),
             doneBox = $("sp-q-done"), counter = $("sp-q-counter"),
-            moreBadge = $("sp-q-more-badge"), delBtn = $("sp-q-del"),
+            moreBadge = $("sp-q-more-badge"), resetBtn = $("sp-q-reset"),
+            regenBtn = $("sp-q-regen"), delBtn = $("sp-q-del"),
             delConfirm = $("sp-q-del-confirm"), delRegenBtn = $("sp-q-del-regen-btn");
 
         if (moreBadge) moreBadge.style.display = q.loading_more ? "inline-block" : "none";
@@ -3833,9 +3961,15 @@ class QuizReviewDialog(QDialog):
 
         var cur = q.current;
         if (!cur || pendingDelId !== cur.id) pendingDelId = "";
+        if (!cur || cur.id !== focusedQuizId || cur.chosen != null) {
+          focusedOpt = -1;
+          focusedQuizId = cur ? String(cur.id || "") : "";
+        }
         if (regenModalId && (!cur || cur.id !== regenModalId || q.loading || q.regenerating || q.completed)) {
           closeRegen();
         }
+        if (resetBtn) resetBtn.style.display = (cur && !q.loading && !q.regenerating && !q.completed) ? "inline-flex" : "none";
+        if (regenBtn) regenBtn.style.display = (cur && cur.can_regen && !q.loading && !q.regenerating && !q.completed) ? "inline-flex" : "none";
         if (delBtn) delBtn.style.display = (cur && !q.loading && !q.regenerating && !q.completed) ? "inline-flex" : "none";
         if (delRegenBtn) delRegenBtn.style.display = (cur && cur.can_regen) ? "inline-block" : "none";
         if (delConfirm) delConfirm.style.display = (pendingDelId && cur && pendingDelId === cur.id && !q.regenerating) ? "flex" : "none";
@@ -3919,6 +4053,7 @@ class QuizReviewDialog(QDialog):
         if (!el) return;
         var act = el.dataset.local;
         if (act === "opt") { if (!el.classList.contains("sp-q-locked")) send("answer:" + el.dataset.quizId + ":" + el.dataset.optIdx); }
+        else if (act === "quizreset") { if (st && st.current) { pendingDelId = ""; focusedOpt = -1; send("reset:" + st.current.id); } }
         else if (act === "prev") send("prev");
         else if (act === "next") send("next");
         else if (act === "close") send("close");
@@ -3950,6 +4085,41 @@ class QuizReviewDialog(QDialog):
           return;
         }
         if (regenModalId && e.key === "Escape") { e.preventDefault(); closeRegen(); return; }
+        if (!regenModalId && st && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          var qCur = st.current;
+          var qOpts = (qCur && Array.isArray(qCur.options)) ? qCur.options : [];
+          if (e.key === "ArrowDown" && !st.loading && !st.regenerating && !st.completed) {
+            e.preventDefault();
+            if (qCur && qCur.chosen == null && qOpts.length > 0) {
+              focusedOpt = (focusedOpt < 0) ? 0 : Math.min(qOpts.length - 1, focusedOpt + 1);
+              applyOptFocus();
+            }
+            return;
+          }
+          if (e.key === "ArrowUp" && !st.loading && !st.regenerating && !st.completed) {
+            e.preventDefault();
+            if (qCur && qCur.chosen == null && qOpts.length > 0) {
+              focusedOpt = (focusedOpt < 0) ? (qOpts.length - 1) : Math.max(0, focusedOpt - 1);
+              applyOptFocus();
+            }
+            return;
+          }
+          if (e.key === "Enter" && !e.repeat) {
+            e.preventDefault();
+            confirmOpt();
+            return;
+          }
+          if (e.key === "ArrowLeft" && !e.repeat && !st.loading && !st.regenerating) {
+            e.preventDefault();
+            send("prev");
+            return;
+          }
+          if (e.key === "ArrowRight" && !e.repeat && !st.loading && !st.regenerating && !st.completed) {
+            e.preventDefault();
+            send("next");
+            return;
+          }
+        }
         if ((e.key === " " || e.code === "Space") && st && !st.loading && !st.completed && st.current && st.current.chosen != null) {
           e.preventDefault();
           send("next");
@@ -3992,9 +4162,9 @@ class QuizReviewDialog(QDialog):
                 f"<style>{CSS}"
                 f"html, body {{ margin: 0; padding: 0; height: 100%; background: {bg}; }}"
                 "#sp-root { min-height: 100%; display: flex; align-items: stretch; justify-content: center; padding: 14px; box-sizing: border-box; }"
-                "#sp-review-wrap { width: 100%; max-width: 720px; display: flex; flex-direction: column; }"
+                "#sp-review-wrap { width: 100%; max-width: 720px; display: flex; flex-direction: column; zoom: var(--sp-zoom, 1); }"
                 "#sp-review-wrap .sp-b-quiz { display: flex; flex-direction: column; width: 100%; }"
-                "#sp-review-wrap #sp-quiz-panel { max-height: calc(100vh - 28px); animation: none; }"
+                "#sp-review-wrap #sp-quiz-panel { max-height: calc((100vh - 28px) / var(--sp-zoom, 1)); animation: none; }"
                 f"</style></head><body><div id='sp-root' class='{night_cls}'>"
                 f"{self._PANEL_HTML}</div><script>{self._REVIEW_JS}</script></body></html>"
             )
@@ -4192,6 +4362,7 @@ class QuizReviewDialog(QDialog):
             }
         return {
             "night": night_mode(),
+            "break_zoom": round(max(0.6, min(2.0, float(conf().get("break_zoom", 1.0) or 1.0))), 2),
             "loading": self.loading,
             "loading_more": self.loading_more,
             "regenerating": bool(self.regenerating_id and cur is not None and cur["id"] == self.regenerating_id),
@@ -4250,6 +4421,20 @@ class QuizReviewDialog(QDialog):
         elif self.index >= len(self.items):
             self.completed = True
             self.index = max(0, len(self.items) - 1)
+        self._notify_change()
+        self._push()
+
+    def reset_quiz(self, quiz_id: str) -> None:
+        if not quiz_id:
+            return
+        pomo.quiz_bank.reset_items([quiz_id])
+        self.answers.pop(quiz_id, None)
+        for idx, q in enumerate(self.items):
+            if q["id"] == quiz_id:
+                updated = dict(q)
+                updated["status"] = "unanswered"
+                self.items[idx] = quiz.shuffle_quiz_options(updated)
+                break
         self._notify_change()
         self._push()
 
@@ -4358,6 +4543,9 @@ class QuizReviewDialog(QDialog):
         elif cmd == "delete" and len(parts) >= 3:
             qid = parts[2]
             QTimer.singleShot(0, lambda q=qid: self.delete_quiz(q))
+        elif cmd == "reset" and len(parts) >= 3:
+            qid = parts[2]
+            QTimer.singleShot(0, lambda q=qid: self.reset_quiz(q))
         elif cmd == "note" and len(parts) >= 3:
             try:
                 nid = int(parts[2])
@@ -4954,17 +5142,19 @@ class SettingsDialog(QDialog):
         self.break_on_time_tolerance.setSpecialValueText("0 sec")
         form.addRow("On-time break tolerance", self.break_on_time_tolerance)
 
-        self.break_screen_shortcut = QKeySequenceEdit(
-            QKeySequence(c.get("break_screen_shortcut") or "")
-        )
-        bs_clear = QPushButton("Clear")
-        bs_clear.setFixedWidth(56)
-        bs_clear.clicked.connect(self.break_screen_shortcut.clear)
-        bs_row = QHBoxLayout()
-        bs_row.setContentsMargins(0, 0, 0, 0)
-        bs_row.setSpacing(6)
-        bs_row.addWidget(self.break_screen_shortcut, 1)
-        bs_row.addWidget(bs_clear)
+        def _shortcut_row(seq_str: str) -> tuple[QHBoxLayout, QKeySequenceEdit]:
+            ed = QKeySequenceEdit(QKeySequence(seq_str))
+            clr = QPushButton("Clear")
+            clr.setFixedWidth(56)
+            clr.clicked.connect(ed.clear)
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
+            row.addWidget(ed, 1)
+            row.addWidget(clr)
+            return row, ed
+
+        bs_row, self.break_screen_shortcut = _shortcut_row(c.get("break_screen_shortcut") or "")
         form.addRow("Show/hide break screen shortcut", bs_row)
 
         self.auto_sync_on_break = QCheckBox("Sync automatically when break starts")
@@ -4983,6 +5173,19 @@ class SettingsDialog(QDialog):
             "syncs (if enabled) and skips straight to focus; once the break timer starts, it just skips."
         )
         form.addRow(tol_note)
+
+        form.addRow(_section_heading("Break & quiz zoom"))
+        zi_row, self.break_zoom_in_shortcut = _shortcut_row(c.get("break_zoom_in_shortcut") or "")
+        zo_row, self.break_zoom_out_shortcut = _shortcut_row(c.get("break_zoom_out_shortcut") or "")
+        zr_row, self.break_zoom_reset_shortcut = _shortcut_row(c.get("break_zoom_reset_shortcut") or "")
+        form.addRow("Zoom in shortcut", zi_row)
+        form.addRow("Zoom out shortcut", zo_row)
+        form.addRow("Reset zoom shortcut", zr_row)
+        form.addRow(
+            _note_label(
+                "Uses isolated CSS zoom on the break screen and Quiz Review window so it never interferes with Zoom for Anki."
+            )
+        )
 
         heading = _section_heading("Break messages")
         form.addRow(heading)
@@ -6548,6 +6751,9 @@ class SettingsDialog(QDialog):
             show_thread=self.show_thread.isChecked(),
             break_screen=self.break_screen.isChecked(),
             break_screen_shortcut=self.break_screen_shortcut.keySequence().toString(),
+            break_zoom_in_shortcut=self.break_zoom_in_shortcut.keySequence().toString(),
+            break_zoom_out_shortcut=self.break_zoom_out_shortcut.keySequence().toString(),
+            break_zoom_reset_shortcut=self.break_zoom_reset_shortcut.keySequence().toString(),
             break_tolerance_seconds=self.break_tolerance.value(),
             break_on_time_tolerance_seconds=self.break_on_time_tolerance.value(),
             auto_sync_on_break=self.auto_sync_on_break.isChecked(),
@@ -6652,6 +6858,7 @@ class SettingsDialog(QDialog):
         bs_act = _menu_actions.get("break_screen")
         if bs_act is not None:
             bs_act.setShortcut(QKeySequence(c.get("break_screen_shortcut") or ""))
+        _sync_zoom_shortcuts(c)
 
         if c["prayer_breaks"] and PrayerGuard.location(c) is None:
             tooltip("Prayer pauses need a location. Choose one in Settings \u2192 Prayer times.", period=5000)
@@ -6899,6 +7106,15 @@ def on_state_shortcuts_will_change(state: str, shortcuts: list) -> None:
                 return _fn()
 
             shortcuts[i] = (key, _wrap_space, *item[2:])
+        elif key in ("Return", "Enter") and callable(fn):
+            def _wrap_return(_fn=fn):
+                if pomo.is_break_covered() and not _praying():
+                    if pomo.quiz_open and not pomo.quiz_regen_modal_open:
+                        pomo._eval("window.SteadyPomo && SteadyPomo.confirmQuizOption()")
+                    return None
+                return _fn()
+
+            shortcuts[i] = (key, _wrap_return, *item[2:])
 
 
 gui_hooks.webview_will_set_content.append(on_webview_will_set_content)

@@ -767,6 +767,9 @@ def main() -> int:
         pomo_css = (ADDON_DIR / "web" / "pomo.css").read_text(encoding="utf-8")
         pomo_js = (ADDON_DIR / "web" / "pomo.js").read_text(encoding="utf-8")
         for needle in (
+            "sp-q-reset",
+            "sp-q-regen",
+            "quizreset",
             "sp-q-regen-modal",
             "sp-q-regen-chip",
             "sp-q-regen-comment",
@@ -778,11 +781,21 @@ def main() -> int:
             "daynext",
         ):
             assert needle in pomo_html, f"Missing {needle} in pomo.html"
-        for needle in ("#sp-q-regen-modal", ".sp-q-regen-card", ".sp-q-regen-chip.sp-on", "sp-quiz-in", "#sp-day-nav", ".sp-day-btn"):
+        for needle in (
+            "#sp-q-regen-modal",
+            ".sp-q-regen-card",
+            ".sp-q-regen-chip.sp-on",
+            "sp-quiz-in",
+            "#sp-day-nav",
+            ".sp-day-btn",
+            ".sp-q-opt.sp-q-kb-focus",
+            "--sp-zoom",
+        ):
             assert needle in pomo_css, f"Missing {needle} in pomo.css"
         for needle in (
             "quizdelregen:",
             "quizregenmodal:",
+            "quizreset:",
             "meta.nid_profiles",
             'e.target.tagName === "TEXTAREA"',
             "document.documentElement.appendChild(root)",
@@ -792,8 +805,39 @@ def main() -> int:
             "lastClickedSessionNum",
             "ev.shiftKey",
             "viewed_day_label",
+            "confirmQuizOption",
+            "ArrowDown",
+            "ArrowUp",
+            "ArrowLeft",
+            "ArrowRight",
+            "--sp-zoom",
         ):
             assert needle in pomo_js, f"Missing {needle} in pomo.js"
+        for needle in ("sp-q-reset", "sp-q-regen", "quizdelregenopen"):
+            assert needle in mod.QuizReviewDialog._PANEL_HTML, f"Missing {needle} in QuizReviewDialog._PANEL_HTML"
+        for needle in ("ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "--sp-zoom", "quizreset", "confirmOpt"):
+            assert needle in mod.QuizReviewDialog._REVIEW_JS, f"Missing {needle} in QuizReviewDialog._REVIEW_JS"
+
+        # Verify zoom shortcuts default to empty and adjust_break_zoom works cleanly
+        assert mod.DEFAULTS["break_zoom_in_shortcut"] == ""
+        assert mod.DEFAULTS["break_zoom_out_shortcut"] == ""
+        assert mod.DEFAULTS["break_zoom_reset_shortcut"] == ""
+        assert dlg.break_zoom_in_shortcut.keySequence().toString() == ""
+        assert dlg.break_zoom_out_shortcut.keySequence().toString() == ""
+        assert dlg.break_zoom_reset_shortcut.keySequence().toString() == ""
+        try:
+            assert pomo.adjust_break_zoom(0.1) == 1.1
+            assert pomo.payload()["break_zoom"] == 1.1
+            for _ in range(20):
+                pomo.adjust_break_zoom(0.1)
+            assert pomo.payload()["break_zoom"] == 2.0
+            for _ in range(30):
+                pomo.adjust_break_zoom(-0.1)
+            assert pomo.payload()["break_zoom"] == 0.6
+            assert pomo.adjust_break_zoom(None) == 1.0
+            assert pomo.payload()["break_zoom"] == 1.0
+        finally:
+            cfg["break_zoom"] = 1.0
 
         # Verify Log tab 3-page structure (Sessions | Breaks | Calls), NO Clear/Reset Cycle buttons, and no clipped buttons
         from datetime import datetime, timedelta
@@ -1098,6 +1142,9 @@ def main() -> int:
             assert pomo.quiz_index == 1
             assert pomo.quiz_items[0]["id"] == first_id
             assert pomo.quiz_answers[first_id] == pomo.quiz_items[0]["correct_index"]
+            pomo.reset_quiz(first_id)
+            assert first_id not in pomo.quiz_answers
+            assert pomo.quiz_bank.get(first_id)["status"] == "unanswered"
             assert pomo.quiz_items[1]["question"] == "Brand new single replacement Q"
             assert pomo.quiz_items[1]["profile_id"] == second_old["profile_id"]
             pomo.close_quiz()
@@ -1142,11 +1189,17 @@ def main() -> int:
         )
         rev_dlg.show()
         app.processEvents()
-        cur_rev = rev_dlg.state_payload()["current"]
+        pl_rev = rev_dlg.state_payload()
+        assert "break_zoom" in pl_rev and pl_rev["break_zoom"] == 1.0
+        cur_rev = pl_rev["current"]
         assert cur_rev is not None
+        assert "can_regen" in cur_rev
         rev_dlg.answer_quiz(cur_rev["id"], cur_rev["correct_index"])
         assert pomo.quiz_bank.get(cur_rev["id"])["status"] == "correct"
         assert rev_changes[0] >= 1
+        rev_dlg.reset_quiz(cur_rev["id"])
+        assert cur_rev["id"] not in rev_dlg.answers
+        assert pomo.quiz_bank.get(cur_rev["id"])["status"] == "unanswered"
         rev_dlg.close()
 
         edit_dlg = mod.QuizEditDialog(pomo.quiz_bank.all_items()[0], bank_dlg)

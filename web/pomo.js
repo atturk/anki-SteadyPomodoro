@@ -22,6 +22,8 @@
   var lastClickedSessionNum = null;
   var pendingDeleteQuizId = "";
   var regenModalQuizId = "";
+  var focusedQuizOpt = -1;
+  var focusedQuizId = "";
   var lastChartsSig = "";
   var lastRenderedQuizKey = "";
   var lastViewedDay = "";
@@ -221,6 +223,7 @@
 
     root.style.setProperty("--sp-idle", String(s.opacity));
     root.style.setProperty("--sp-scale", String(s.scale || 1));
+    root.style.setProperty("--sp-zoom", String(s.break_zoom || 1));
     root.style.setProperty("--sp-glow-scale", String(s.glow_scale || 1));
     if (s.focus_color) root.style.setProperty("--sp-focus", s.focus_color);
     else root.style.removeProperty("--sp-focus");
@@ -1047,11 +1050,42 @@
     send("quizdelregen:" + qid + ":" + encodeURIComponent(feedback));
   }
 
+  function applyQuizOptFocus() {
+    var host = $("sp-q-options");
+    if (!host) return;
+    var btns = host.querySelectorAll(".sp-q-opt");
+    for (var i = 0; i < btns.length; i++) {
+      var on = (i === focusedQuizOpt);
+      btns[i].classList.toggle("sp-q-kb-focus", on);
+      if (on && btns[i].scrollIntoView) {
+        try { btns[i].scrollIntoView({ block: "nearest" }); } catch (_e) {}
+      }
+    }
+  }
+
+  function confirmQuizOption() {
+    if (!state || !state.quiz || !state.quiz.open || state.quiz.loading ||
+        state.quiz.regenerating || state.quiz.completed || regenModalQuizId) {
+      return false;
+    }
+    var cur = state.quiz.current;
+    if (!cur || cur.chosen != null || focusedQuizOpt < 0) return false;
+    var opts = Array.isArray(cur.options) ? cur.options : [];
+    if (focusedQuizOpt >= opts.length) return false;
+    var pick = focusedQuizOpt;
+    focusedQuizOpt = -1;
+    applyQuizOptFocus();
+    send("quizanswer:" + cur.id + ":" + pick);
+    return true;
+  }
+
   function renderQuiz(q) {
     var panel = $("sp-quiz-panel");
     if (!panel) return;
     if (!q || !q.open) {
       pendingDeleteQuizId = "";
+      focusedQuizOpt = -1;
+      focusedQuizId = "";
       lastRenderedQuizKey = "";
       closeRegenModal(true);
       return;
@@ -1063,6 +1097,7 @@
     var doneBox = $("sp-q-done");
     var counter = $("sp-q-counter");
     var moreBadge = $("sp-q-more-badge");
+    var resetBtn = $("sp-q-reset");
     var delBtn = $("sp-q-del");
     var delConfirm = $("sp-q-del-confirm");
     var delRegenBtn = $("sp-q-del-regen-btn");
@@ -1077,9 +1112,14 @@
     if (!cur || pendingDeleteQuizId !== cur.id) {
       pendingDeleteQuizId = "";
     }
+    if (!cur || cur.id !== focusedQuizId || cur.chosen != null) {
+      focusedQuizOpt = -1;
+      focusedQuizId = cur ? String(cur.id || "") : "";
+    }
     if (regenModalQuizId && (!cur || cur.id !== regenModalQuizId || q.loading || q.regenerating || q.completed)) {
       closeRegenModal(true);
     }
+    if (resetBtn) resetBtn.style.display = (cur && !q.loading && !q.regenerating && !q.completed) ? "inline-flex" : "none";
     if (delBtn) delBtn.style.display = (cur && !q.loading && !q.regenerating && !q.completed) ? "inline-flex" : "none";
     if (delRegenBtn) delRegenBtn.style.display = (cur && cur.can_regen) ? "inline-block" : "none";
     if (delConfirm) delConfirm.style.display = (pendingDeleteQuizId && cur && pendingDeleteQuizId === cur.id && !q.regenerating) ? "flex" : "none";
@@ -1329,15 +1369,54 @@
       closeRegenModal(true);
       return;
     }
-    if (state.quiz && state.quiz.open && (e.key === " " || e.code === "Space") &&
-        !e.metaKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
-      e.stopPropagation();
-      if (!e.repeat && !state.quiz.loading && !state.quiz.completed &&
-          state.quiz.current && state.quiz.current.chosen != null) {
-        send("quiznext");
+    if (state.quiz && state.quiz.open && !regenModalQuizId && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      var qCur = state.quiz.current;
+      var qOpts = (qCur && Array.isArray(qCur.options)) ? qCur.options : [];
+      if (e.key === "ArrowDown" && !state.quiz.loading && !state.quiz.regenerating && !state.quiz.completed) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (qCur && qCur.chosen == null && qOpts.length > 0) {
+          focusedQuizOpt = (focusedQuizOpt < 0) ? 0 : Math.min(qOpts.length - 1, focusedQuizOpt + 1);
+          applyQuizOptFocus();
+        }
+        return;
       }
-      return;
+      if (e.key === "ArrowUp" && !state.quiz.loading && !state.quiz.regenerating && !state.quiz.completed) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (qCur && qCur.chosen == null && qOpts.length > 0) {
+          focusedQuizOpt = (focusedQuizOpt < 0) ? (qOpts.length - 1) : Math.max(0, focusedQuizOpt - 1);
+          applyQuizOptFocus();
+        }
+        return;
+      }
+      if (e.key === "Enter" && !e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        confirmQuizOption();
+        return;
+      }
+      if (e.key === "ArrowLeft" && !e.repeat && !state.quiz.loading && !state.quiz.regenerating) {
+        e.preventDefault();
+        e.stopPropagation();
+        send("quizprev");
+        return;
+      }
+      if (e.key === "ArrowRight" && !e.repeat && !state.quiz.loading && !state.quiz.regenerating && !state.quiz.completed) {
+        e.preventDefault();
+        e.stopPropagation();
+        send("quiznext");
+        return;
+      }
+      if (e.key === " " || e.code === "Space") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat && !state.quiz.loading && !state.quiz.completed &&
+            qCur && qCur.chosen != null) {
+          send("quiznext");
+        }
+        return;
+      }
     }
     if (e.target && e.target.id === "sp-g-keys" && !state.expired && !e.metaKey && !e.ctrlKey) {
       return;
@@ -1393,6 +1472,13 @@
           send("quizanswer:" + localEl.dataset.quizId + ":" + localEl.dataset.optIdx);
         } else if (act === "quiznote") {
           send("quiznote:" + localEl.dataset.nid);
+        } else if (act === "quizreset") {
+          if (state && state.quiz && state.quiz.current) {
+            pendingDeleteQuizId = "";
+            focusedQuizOpt = -1;
+            lastRenderedQuizKey = "";
+            send("quizreset:" + state.quiz.current.id);
+          }
         } else if (act === "quizdelask") {
           if (state && state.quiz && state.quiz.current) {
             pendingDeleteQuizId = state.quiz.current.id;
@@ -1509,6 +1595,7 @@
     sync: sync,
     chime: chime,
     pulse: pulse,
+    confirmQuizOption: confirmQuizOption,
     stop: function () {
       clearInterval(ticker);
       if (pulseTimer) clearTimeout(pulseTimer);
